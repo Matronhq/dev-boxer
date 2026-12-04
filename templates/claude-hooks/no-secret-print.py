@@ -167,30 +167,28 @@ def output_is_safe(pipe, idx: int, sink=None) -> bool:
     return len(pipe) - 1 > idx and bool((sink or SAFE_SINK_STAGE).match(last))
 
 
-# Sinks that print only a hash or a count of what they read. `cut -d= -f1` is not one: it passes through any line
-# without an '=', so it hides values only from a template that prints KEY=VALUE lines.
+# Sinks that print only a hash or a count of what they read. `cut -d= -f1` is not one for docker inspect: it passes
+# any line without an '=' (a bare value, or the second line of a multi-line value) through unchanged.
 HASH_SINK_STAGE = re.compile(r"^(?:wc|sha\d*sum|md5sum|b2sum)(?:\s+-[a-z]+)*\s*$")
-# The one template whose output `cut -d= -f1` reduces to names: each environment entry, whole, on its own line.
-PLAIN_ENV_LIST = re.compile(r"^\s*{{-?\s*range\s+\.Config\.Env\s*-?}}\s*{{-?\s*println\s+\.\s*-?}}\s*{{-?\s*end\s*-?}}\s*$")
 
 
 def inspect_format_leaks(f: str) -> bool:
     """A docker inspect format that can print environment values.
 
     Go templates reach the environment in many spellings (pipelines, index, printf, trim markers, variables), so
-    this looks at what the template touches rather than at whole expressions: .Env anywhere, the whole .Config, or
-    the whole object (a bare `.` or `$`). `--format json` is docker's alias for `{{json .}}`. A `with` or `if` on
-    .Config only sets the context; whatever it then prints is checked by the same rules.
+    this errs towards refusing: .Env anywhere, the whole .Config, the whole object (a bare `.`), any `$` (a
+    template variable, or a shell variable whose value the hook cannot see), and `json`, docker's alias for
+    `{{json .}}`. Quoted text is not skipped, because outside an action quotes are literal text. A `with` or `if`
+    on .Config only sets the context; whatever it then prints is checked by the same rules.
     """
-    if f.strip() == "json":
+    if f.strip() == "json" or "$" in f:
         return True
-    code = re.sub(r'"(?:[^"\\]|\\.)*"|`[^`]*`', '""', f)  # string literals hold no field references
-    if re.search(r"\.Env\b", code):
+    if re.search(r"\.Env\b", f):
         return True
-    for m in re.finditer(r"\.Config(?![.\w])", code):
-        if not re.search(r"(?:with|if)\s+$", code[:m.start()]):
+    for m in re.finditer(r"\.Config(?![.\w])", f):
+        if not re.search(r"(?:with|if)\s+$", f[:m.start()]):
             return True
-    return bool(re.search(r"(?<![\w\])$])\.(?![\w])|\$(?![\w.])|\$\.(?![\w])", code))
+    return bool(re.search(r"(?<![\w\])])\.(?![\w])", f))
 
 
 def inspect_formats(w):
@@ -202,7 +200,7 @@ def inspect_formats(w):
         elif a.startswith("--format="):
             out.append(a[len("--format="):])
         elif a.startswith("-f") and len(a) > 2 and not a.startswith("--"):
-            out.append(a[2:])
+            out.append(a[3:] if a[2] == "=" else a[2:])
     return out
 
 
@@ -250,14 +248,10 @@ def check(cmd: str) -> None:
                 if not formats and not safe:
                     deny("`docker inspect` prints the container's environment, secrets included. "
                          "Use `--format` with the exact fields you need.")
-                leaking = [f for f in formats if inspect_format_leaks(f)]
-                names_only = bool(leaking) and all(PLAIN_ENV_LIST.match(f) for f in leaking) and safe
-                if leaking and not names_only and not output_is_safe(pipe, idx, HASH_SINK_STAGE):
-                    deny("This `docker inspect --format` prints the container's environment (or all of it), "
+                if any(inspect_format_leaks(f) for f in formats) and not output_is_safe(pipe, idx, HASH_SINK_STAGE):
+                    deny("This `docker inspect --format` can print the container's environment (or all of it), "
                          "secrets included, and a filter on names does not hide every one. Ask for the exact "
-                         "non-environment fields you need, list names only with "
-                         "`--format '{{range .Config.Env}}{{println .}}{{end}}' | cut -d= -f1`, hash or count "
-                         "the output, or redirect it to a file.")
+                         "non-environment fields you need, hash or count the output, or redirect it to a file.")
             # Secret files read by a printing tool.
             if prog not in READERS:
                 continue

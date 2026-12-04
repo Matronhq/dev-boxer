@@ -152,7 +152,7 @@ def redirected(stage: str) -> bool:
     return bool(m) and m.group(1) not in ("/dev/stdout", "/dev/stderr", "/dev/tty")
 
 
-def output_is_safe(pipe, idx: int) -> bool:
+def output_is_safe(pipe, idx: int, sink=None) -> bool:
     """Everything stage idx prints ends up in a file or a safe sink, and nothing on the way copies it out."""
     for st in pipe[idx:]:
         w = words(st) or []
@@ -164,12 +164,33 @@ def output_is_safe(pipe, idx: int) -> bool:
         if redirected(st):
             return True
     last = pipe[-1].strip()
-    return len(pipe) - 1 > idx and bool(SAFE_SINK_STAGE.match(last))
+    return len(pipe) - 1 > idx and bool((sink or SAFE_SINK_STAGE).match(last))
 
 
-# A docker inspect format that prints environment values: anything reading .Env (.Config.Env, index .Config.Env 0),
-# the whole .Config, or the whole object ({{.}}, {{json .}}).
-ENV_FORMAT = re.compile(r"\.Env\b|\.Config\s*(?:}}|\))|{{-?\s*(?:json\s+|println\s+|print\s+)?\.\s*-?}}")
+# Sinks that print only a hash or a count of what they read. `cut -d= -f1` is not one: it passes through any line
+# without an '=', so it hides values only from a template that prints KEY=VALUE lines.
+HASH_SINK_STAGE = re.compile(r"^(?:wc|sha\d*sum|md5sum|b2sum)(?:\s+-[a-z]+)*\s*$")
+# The one template whose output `cut -d= -f1` reduces to names: each environment entry, whole, on its own line.
+PLAIN_ENV_LIST = re.compile(r"^\s*{{-?\s*range\s+\.Config\.Env\s*-?}}\s*{{-?\s*println\s+\.\s*-?}}\s*{{-?\s*end\s*-?}}\s*$")
+
+
+def inspect_format_leaks(f: str) -> bool:
+    """A docker inspect format that can print environment values.
+
+    Go templates reach the environment in many spellings (pipelines, index, printf, trim markers, variables), so
+    this looks at what the template touches rather than at whole expressions: .Env anywhere, the whole .Config, or
+    the whole object (a bare `.` or `$`). `--format json` is docker's alias for `{{json .}}`. A `with` or `if` on
+    .Config only sets the context; whatever it then prints is checked by the same rules.
+    """
+    if f.strip() == "json":
+        return True
+    code = re.sub(r'"(?:[^"\\]|\\.)*"|`[^`]*`', '""', f)  # string literals hold no field references
+    if re.search(r"\.Env\b", code):
+        return True
+    for m in re.finditer(r"\.Config(?![.\w])", code):
+        if not re.search(r"(?:with|if)\s+$", code[:m.start()]):
+            return True
+    return bool(re.search(r"(?<![\w\])$])\.(?![\w])|\$(?![\w.])|\$\.(?![\w])", code))
 
 
 def inspect_formats(w):
@@ -229,11 +250,14 @@ def check(cmd: str) -> None:
                 if not formats and not safe:
                     deny("`docker inspect` prints the container's environment, secrets included. "
                          "Use `--format` with the exact fields you need.")
-                if any(ENV_FORMAT.search(f) for f in formats) and not safe:
+                leaking = [f for f in formats if inspect_format_leaks(f)]
+                names_only = bool(leaking) and all(PLAIN_ENV_LIST.match(f) for f in leaking) and safe
+                if leaking and not names_only and not output_is_safe(pipe, idx, HASH_SINK_STAGE):
                     deny("This `docker inspect --format` prints the container's environment (or all of it), "
                          "secrets included, and a filter on names does not hide every one. Ask for the exact "
-                         "non-environment fields you need, list names only with `| cut -d= -f1`, or redirect "
-                         "the output to a file.")
+                         "non-environment fields you need, list names only with "
+                         "`--format '{{range .Config.Env}}{{println .}}{{end}}' | cut -d= -f1`, hash or count "
+                         "the output, or redirect it to a file.")
             # Secret files read by a printing tool.
             if prog not in READERS:
                 continue

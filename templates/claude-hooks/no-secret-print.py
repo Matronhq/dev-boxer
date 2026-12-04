@@ -9,7 +9,8 @@ Blocks, unless the output provably goes somewhere other than the transcript:
   * reading a secret-bearing file (.env*, auth.json, .netrc, *.pem, id_rsa*, credentials, .secrets/...,
     secrets.json, secret.txt) with a printing tool (cat, grep, sed, awk, head, tail, ...);
   * dumping the environment (bare `env` / `printenv` / `export -p` / `set`, or printenv of a secret-like name);
-  * `docker compose config` and `docker inspect` without a narrowing flag (both print resolved env values).
+  * `docker compose config` and `docker inspect` without a narrowing flag (both print resolved env values), and a
+    `docker inspect --format` that prints the environment or the whole object.
 
 Allowed forms:
   * exact-key reads: grep -E '^(KEY_ONE|KEY_TWO)=' file, where every key is spelled out and followed by "=",
@@ -166,6 +167,24 @@ def output_is_safe(pipe, idx: int) -> bool:
     return len(pipe) - 1 > idx and bool(SAFE_SINK_STAGE.match(last))
 
 
+# A docker inspect format that prints environment values: anything reading .Env (.Config.Env, index .Config.Env 0),
+# the whole .Config, or the whole object ({{.}}, {{json .}}).
+ENV_FORMAT = re.compile(r"\.Env\b|\.Config\s*(?:}}|\))|{{-?\s*(?:json\s+|println\s+|print\s+)?\.\s*-?}}")
+
+
+def inspect_formats(w):
+    """The --format / -f templates given to docker inspect, in any of their spellings."""
+    out, args = [], w[1:]
+    for i, a in enumerate(args):
+        if a in ("-f", "--format") and i + 1 < len(args):
+            out.append(args[i + 1])
+        elif a.startswith("--format="):
+            out.append(a[len("--format="):])
+        elif a.startswith("-f") and len(a) > 2 and not a.startswith("--"):
+            out.append(a[2:])
+    return out
+
+
 def exact_key_grep(w) -> bool:
     """grep that prints only keys named in full, each followed by '=' and none secret-looking."""
     opts = [a for a in w[1:] if a.startswith("-")]
@@ -206,9 +225,15 @@ def check(cmd: str) -> None:
                     deny("`docker compose config` prints resolved environment values, secrets included. "
                          "Use `--services`, `--profiles` or `--images`, or redirect it to a file.")
             if prog == "docker" and len(w) > 1 and w[1] in ("inspect", "container") and "inspect" in w[1:3]:
-                if not any(a in ("-f", "--format") or a.startswith("--format=") for a in w) and not safe:
+                formats = inspect_formats(w)
+                if not formats and not safe:
                     deny("`docker inspect` prints the container's environment, secrets included. "
                          "Use `--format` with the exact fields you need.")
+                if any(ENV_FORMAT.search(f) for f in formats) and not safe:
+                    deny("This `docker inspect --format` prints the container's environment (or all of it), "
+                         "secrets included, and a filter on names does not hide every one. Ask for the exact "
+                         "non-environment fields you need, list names only with `| cut -d= -f1`, or redirect "
+                         "the output to a file.")
             # Secret files read by a printing tool.
             if prog not in READERS:
                 continue

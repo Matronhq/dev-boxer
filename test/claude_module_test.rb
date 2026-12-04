@@ -110,6 +110,27 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision("printenv API_KEY")
     assert_equal "deny", secret_decision("docker compose config")
     assert_equal "deny", secret_decision("docker inspect web")
+    # A format that prints the environment, with a name filter after it: the filter misses names like COMPOSER_AUTH.
+    assert_equal "deny", secret_decision(%(docker inspect web --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -v TOKEN))
+    assert_equal "deny", secret_decision(%(docker inspect --format='{{json .Config}}' web))
+    assert_equal "deny", secret_decision(%(docker container inspect -f '{{json .}}' web))
+    assert_equal "deny", secret_decision(%(docker inspect -f'{{index .Config.Env 0}}' web))
+    # Other spellings of the same output: pipelines, index, printf, trim markers, variables, the json keyword.
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{ .Config | json }}' web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{ . | json }}' web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{index .Config "Env"}}' web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{- .Config -}}' web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{printf "%v" .}}' web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{json $}}' web))
+    assert_equal "deny", secret_decision(%(docker inspect --format json web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{with .Config}}{{json .}}{{end}}' web))
+    # cut -d= -f1 passes a line with no '=', so it hides nothing from a template that prints bare values.
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{range .Config.Env}}{{println (index (split . "=") 1)}}{{end}}' web | cut -d= -f1))
+    # A multi-line value's later lines have no '=', so cut passes them through even from the plain listing.
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' web | cut -d= -f1))
+    assert_equal "deny", secret_decision(%(docker inspect -f=json web))
+    assert_equal "deny", secret_decision(%(F='{{json .}}'; docker inspect -f"$F" web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '"{{json .Config}}"' web))
     assert_includes secret_reason("cat .env"), "cut -d= -f1"
     # Ways round a looser check: more fields, wrapper options, quoted ">", loose or inverted patterns,
     # a sink before the reader, a tee on the way, option-only printenv.
@@ -145,6 +166,10 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_nil secret_decision("env FOO=1 node script.js")
     assert_nil secret_decision("docker compose config --services")
     assert_nil secret_decision(%(docker inspect -f "{{.State.Status}}" web))
+    assert_nil secret_decision(%(docker inspect -f "{{.Config.Image}} {{json .Mounts}}" web))
+    assert_nil secret_decision(%(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' web > env.txt))
+    assert_nil secret_decision(%(docker inspect --format '{{with .Config}}{{.Image}}{{end}}' web))
+    assert_nil secret_decision(%(docker inspect --format '{{json .Config}}' web | sha256sum))
     assert_nil secret_decision("cat .env.example")
     assert_nil secret_decision("cat no-secret-print.py")
     assert_nil secret_decision("ls -la .env")

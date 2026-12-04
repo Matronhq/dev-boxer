@@ -9,7 +9,8 @@ Blocks, unless the output provably goes somewhere other than the transcript:
   * reading a secret-bearing file (.env*, auth.json, .netrc, *.pem, id_rsa*, credentials, .secrets/...,
     secrets.json, secret.txt) with a printing tool (cat, grep, sed, awk, head, tail, ...);
   * dumping the environment (bare `env` / `printenv` / `export -p` / `set`, or printenv of a secret-like name);
-  * `docker compose config` and `docker inspect` without a narrowing flag (both print resolved env values).
+  * `docker compose config` and `docker inspect` without a narrowing flag (both print resolved env values), and a
+    `docker inspect --format` that prints the environment or the whole object.
 
 Allowed forms:
   * exact-key reads: grep -E '^(KEY_ONE|KEY_TWO)=' file, where every key is spelled out and followed by "=",
@@ -151,7 +152,7 @@ def redirected(stage: str) -> bool:
     return bool(m) and m.group(1) not in ("/dev/stdout", "/dev/stderr", "/dev/tty")
 
 
-def output_is_safe(pipe, idx: int) -> bool:
+def output_is_safe(pipe, idx: int, sink=None) -> bool:
     """Everything stage idx prints ends up in a file or a safe sink, and nothing on the way copies it out."""
     for st in pipe[idx:]:
         w = words(st) or []
@@ -163,7 +164,44 @@ def output_is_safe(pipe, idx: int) -> bool:
         if redirected(st):
             return True
     last = pipe[-1].strip()
-    return len(pipe) - 1 > idx and bool(SAFE_SINK_STAGE.match(last))
+    return len(pipe) - 1 > idx and bool((sink or SAFE_SINK_STAGE).match(last))
+
+
+# Sinks that print only a hash or a count of what they read. `cut -d= -f1` is not one for docker inspect: it passes
+# any line without an '=' (a bare value, or the second line of a multi-line value) through unchanged.
+HASH_SINK_STAGE = re.compile(r"^(?:wc|sha\d*sum|md5sum|b2sum)(?:\s+-[a-z]+)*\s*$")
+
+
+def inspect_format_leaks(f: str) -> bool:
+    """A docker inspect format that can print environment values.
+
+    Go templates reach the environment in many spellings (pipelines, index, printf, trim markers, variables), so
+    this errs towards refusing: .Env anywhere, the whole .Config, the whole object (a bare `.`), any `$` (a
+    template variable, or a shell variable whose value the hook cannot see), and `json`, docker's alias for
+    `{{json .}}`. Quoted text is not skipped, because outside an action quotes are literal text. A `with` or `if`
+    on .Config only sets the context; whatever it then prints is checked by the same rules.
+    """
+    if f.strip() == "json" or "$" in f:
+        return True
+    if re.search(r"\.Env\b", f):
+        return True
+    for m in re.finditer(r"\.Config(?![.\w])", f):
+        if not re.search(r"(?:with|if)\s+$", f[:m.start()]):
+            return True
+    return bool(re.search(r"(?<![\w\])])\.(?![\w])", f))
+
+
+def inspect_formats(w):
+    """The --format / -f templates given to docker inspect, in any of their spellings."""
+    out, args = [], w[1:]
+    for i, a in enumerate(args):
+        if a in ("-f", "--format") and i + 1 < len(args):
+            out.append(args[i + 1])
+        elif a.startswith("--format="):
+            out.append(a[len("--format="):])
+        elif a.startswith("-f") and len(a) > 2 and not a.startswith("--"):
+            out.append(a[3:] if a[2] == "=" else a[2:])
+    return out
 
 
 def exact_key_grep(w) -> bool:
@@ -206,9 +244,14 @@ def check(cmd: str) -> None:
                     deny("`docker compose config` prints resolved environment values, secrets included. "
                          "Use `--services`, `--profiles` or `--images`, or redirect it to a file.")
             if prog == "docker" and len(w) > 1 and w[1] in ("inspect", "container") and "inspect" in w[1:3]:
-                if not any(a in ("-f", "--format") or a.startswith("--format=") for a in w) and not safe:
+                formats = inspect_formats(w)
+                if not formats and not safe:
                     deny("`docker inspect` prints the container's environment, secrets included. "
                          "Use `--format` with the exact fields you need.")
+                if any(inspect_format_leaks(f) for f in formats) and not output_is_safe(pipe, idx, HASH_SINK_STAGE):
+                    deny("This `docker inspect --format` can print the container's environment (or all of it), "
+                         "secrets included, and a filter on names does not hide every one. Ask for the exact "
+                         "non-environment fields you need, hash or count the output, or redirect it to a file.")
             # Secret files read by a printing tool.
             if prog not in READERS:
                 continue

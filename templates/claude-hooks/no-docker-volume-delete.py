@@ -71,7 +71,11 @@ def drop_text_heredocs(text):
         line = lines[i]
         out.append(line)
         m = re.search(r"<<-?\s*(['\"])(\w+)\1", line)
-        if m and "|" not in line:
+        # Only a real heredoc operator counts, not "<<'EOF'" quoted as an
+        # argument: the quotes before it must be balanced ("$( opens a
+        # substitution, where a heredoc is real).
+        before = line[:m.start()].replace('"$(', " ") if m else ""
+        if m and "|" not in line and before.count('"') % 2 == 0 and before.count("'") % 2 == 0:
             # The command the heredoc belongs to: the part of the line after
             # the last ; or & before the <<.
             segment = re.split(r"[;&]", line[:m.start()])[-1].split()

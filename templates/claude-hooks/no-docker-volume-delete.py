@@ -25,9 +25,10 @@ don't hide a delete. The price is that plain text naming such a command (a
 commit message, a grep pattern) is refused too; the deny message says how
 to pass such text from a file instead.
 
-The one exemption: the body of a quoted heredoc (<<'EOF') read by git or gh,
-the usual way to pass a commit message or PR body, when the opening line
-has no pipe.
+There are no exemptions, heredoc bodies included: telling a heredoc that
+is only text from one that runs needs the shell's full grammar, and every
+partial version left a gap. Commit messages and PR bodies that name such a
+command go in a file (git commit -F file, gh pr create --body-file file).
 
 This guards against mistakes, not against someone set on getting round it:
 it reads the command text, not scripts the command runs, and can't see
@@ -38,8 +39,6 @@ import os
 import re
 import sys
 
-# Commands that read a heredoc as text (a commit message or PR body), never as commands.
-TEXT_READERS = {"git", "gh"}
 DOCKER_WORDS = {"docker", "docker-compose"}
 
 
@@ -64,56 +63,6 @@ def command_deletes(words):
         elif docker_seen and words[i] in ("rm", "down") and any(is_volumes_flag(w) for w in words[i + 1:]):
             return True
     return False
-
-
-def outside_quotes(prefix):
-    """True if the shell would be outside any quotes at the end of prefix.
-    Inside a $( ) substitution, even one in double quotes, a heredoc is real,
-    and a finished substitution leaves the quote state it started in."""
-    stack, i = [], 0
-    while i < len(prefix):
-        c, top = prefix[i], (stack[-1] if stack else None)
-        if top == "'":
-            if c == "'":
-                stack.pop()
-        elif c == "\\":
-            i += 1
-        elif prefix.startswith("$(", i):
-            stack.append("(")
-            i += 1
-        elif top == '"':
-            if c == '"':
-                stack.pop()
-        elif c in "'\"(":
-            stack.append(c)
-        elif c == ")" and top == "(":
-            stack.pop()
-        i += 1
-    return not any(s in "'\"" for s in stack[-1:])
-
-
-def drop_text_heredocs(text):
-    """Drop the body of a quoted heredoc that git or gh reads as a message."""
-    lines = text.split("\n")
-    out, i = [], 0
-    while i < len(lines):
-        line = lines[i]
-        out.append(line)
-        m = re.search(r"<<-?\s*(['\"])(\w+)\1", line)
-        # Only a real heredoc operator counts, not "<<'EOF'" quoted as an
-        # argument, and never when the line pipes into something.
-        # Quote state carries over from earlier lines (a quoted argument can
-        # span lines), so read everything kept so far up to the marker.
-        if m and "|" not in line and outside_quotes("\n".join(out[:-1] + [line[:m.start()]])):
-            # The command the heredoc belongs to: the part of the line after
-            # the last ; or & before the <<.
-            segment = re.split(r"[;&]", line[:m.start()])[-1].split()
-            reader = os.path.basename(segment[0]) if segment else ""
-            end = next((j for j in range(i + 1, len(lines)) if lines[j].strip() == m.group(2)), None)
-            if end is not None and reader in TEXT_READERS:
-                i = end
-        i += 1
-    return "\n".join(out)
 
 
 def split_everywhere(text):
@@ -165,7 +114,6 @@ def reading_deletes(text):
 def text_deletes(text):
     # The shell removes a backslash-newline entirely, joining the two lines.
     text = re.sub(r"\\\n", "", text)
-    text = drop_text_heredocs(text)
     # Refuse if either reading finds a delete: failing closed is the point.
     return reading_deletes(split_everywhere(text)) or reading_deletes(join_quoted(text))
 
@@ -186,7 +134,8 @@ def main():
                     "your own named containers and networks; images and build cache may be "
                     "pruned. If a volume really has to go, ask the box's owner. If the command "
                     "only mentions this as text (a commit message, a search), write the text "
-                    "to a file with the Write tool and pass the file instead."
+                    "to a file with the Write tool and pass the file instead (git commit -F, "
+                    "gh --body-file); heredocs are checked like any other text."
                 ),
             }
         }))

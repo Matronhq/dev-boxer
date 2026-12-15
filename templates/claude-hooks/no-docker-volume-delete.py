@@ -87,10 +87,34 @@ def drop_text_heredocs(text):
     return "\n".join(out)
 
 
+def unquote(text):
+    """Drop quotes and backslashes the way the shell would, and blank out
+    separators inside quotes so they don't cut a command in two."""
+    out, quote, i = [], None, 0
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and quote != "'":
+            if i + 1 < len(text):
+                out.append(text[i + 1])
+            i += 2
+            continue
+        if quote and c == quote:
+            quote = None
+        elif not quote and c in "'\"":
+            quote = c
+        elif quote and c in ";&|\n":
+            out.append(" ")
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def text_deletes(text):
-    text = re.sub(r"\\\n", " ", text)
+    # The shell removes a backslash-newline entirely, joining the two lines.
+    text = re.sub(r"\\\n", "", text)
     text = drop_text_heredocs(text)
-    text = re.sub(r"[\"'\\]", "", text)
+    text = unquote(text)
     text = re.sub(r"\d*[<>]+&?|\$\(|[()`{}]", " ", text)
     commands = [c.split() for c in re.split(r"[;&|\n]", text)]
     if not any(os.path.basename(w) in DOCKER_WORDS for c in commands for w in c):

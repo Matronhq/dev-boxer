@@ -229,6 +229,8 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", volume_decision(%Q{git commit -m "$(cat <<'EOF'\n$(echo ")")\nEOF\n)" ; x="\ngit status <<'EOF'\n"\ndocker volume prune -f\nEOF})
     assert_nil volume_decision(%(git commit -F - <<'EOF'\nFix a typo in the docker docs\nEOF))
     assert_nil volume_decision("git commit -F /tmp/message.txt")
+    assert_equal "deny", volume_decision(%Q{git commit -F - <<'EOF'\nit's fixed\nEOF\ndocker compose -f ';' down -v})
+    assert_equal "deny", volume_decision(%Q{cat <<'EOF'\nsay "hi\nEOF\ndocker compose -f "a;b" down --volumes})
     assert_nil volume_decision("docker run --rm -v data:/data alpine ls")
     assert_nil volume_decision("rm -v notes.txt")
     assert_equal "deny", volume_decision("bash <<EOF\ndocker volume prune -f\nEOF")

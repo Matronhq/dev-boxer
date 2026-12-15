@@ -114,8 +114,13 @@ def reading_deletes(text):
 def text_deletes(text):
     # The shell removes a backslash-newline entirely, joining the two lines.
     text = re.sub(r"\\\n", "", text)
-    # Refuse if either reading finds a delete: failing closed is the point.
-    return reading_deletes(split_everywhere(text)) or reading_deletes(join_quoted(text))
+    # Refuse if any reading finds a delete: failing closed is the point.
+    # The quote-aware reading runs over the whole text and again line by
+    # line, so a stray quote (an apostrophe in a heredoc message) can't flip
+    # the quote state of the lines after it.
+    return (reading_deletes(split_everywhere(text))
+            or reading_deletes(join_quoted(text))
+            or any(reading_deletes(join_quoted(line)) for line in text.split("\n")))
 
 
 def main():

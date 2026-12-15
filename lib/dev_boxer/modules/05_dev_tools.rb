@@ -6,6 +6,12 @@ module DevBoxer
       module_name  "dev-tools"
       module_order 5
 
+      # Node.js major installed from NodeSource. 26 is the Active LTS line
+      # (supported until April 2029). A box on another major is moved to this
+      # one: the NodeSource setup script swaps the apt source and apt-get
+      # install upgrades the package.
+      NODE_MAJOR = 26
+
       BASE_PACKAGES = %w[
         git build-essential make cmake htop jq unzip wget curl tree ffmpeg
         qrencode
@@ -33,12 +39,12 @@ module DevBoxer
       end
 
       def install_node
-        if shell.command_exists?("node") && shell.sh!("node --version").include?("v22")
-          skip "Node.js 22 already installed"
+        if shell.command_exists?("node") && shell.sh!("node --version").start_with?("v#{NODE_MAJOR}.")
+          skip "Node.js #{NODE_MAJOR} already installed"
           return
         end
-        info "Installing Node.js 22 LTS"
-        shell.sh!("curl -fsSL https://deb.nodesource.com/setup_22.x | bash -")
+        info "Installing Node.js #{NODE_MAJOR} LTS"
+        shell.sh!("curl -fsSL https://deb.nodesource.com/setup_#{NODE_MAJOR}.x | bash -")
         shell.apt_install("nodejs")
         ok "Node.js installed"
       end

@@ -10,9 +10,12 @@ may prune images and build cache, but never volumes. This blocks:
   docker rm / docker container rm with -v or --volumes
 
 It fails closed and does not try to parse shell or Docker options. Quotes,
-backslashes, redirections and substitution brackets are dropped, the text
-is cut into commands only at ; & | and new lines, and then, if the command
-text mentions docker at all:
+backslashes (inside single quotes too, since a quoted script may run in an
+inner shell), redirections and substitution brackets are dropped. The text
+is cut into commands at ; & | and new lines in two ways, and a delete found
+by either is refused: once with every separator counting (as a quoted
+`bash -c` script would run), once with quoted or escaped separators kept
+inside their word (a file named ';'). Then, if the text mentions docker:
   - any command with the words `volume prune|rm|remove` is refused;
   - any command with `system prune` and a --volumes flag is refused;
   - any command where `docker`, `docker-compose` or `compose` comes before
@@ -63,6 +66,24 @@ def command_deletes(words):
     return False
 
 
+def outside_quotes(prefix):
+    """True if the shell would be outside any quotes at the end of prefix.
+    "$( starts a substitution, where a heredoc is real."""
+    prefix = prefix.replace('"$(', " ")
+    quote, i = None, 0
+    while i < len(prefix):
+        c = prefix[i]
+        if c == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote and c == quote:
+            quote = None
+        elif not quote and c in "'\"":
+            quote = c
+        i += 1
+    return quote is None
+
+
 def drop_text_heredocs(text):
     """Drop the body of a quoted heredoc that git or gh reads as a message."""
     lines = text.split("\n")
@@ -72,10 +93,8 @@ def drop_text_heredocs(text):
         out.append(line)
         m = re.search(r"<<-?\s*(['\"])(\w+)\1", line)
         # Only a real heredoc operator counts, not "<<'EOF'" quoted as an
-        # argument: the quotes before it must be balanced ("$( opens a
-        # substitution, where a heredoc is real).
-        before = line[:m.start()].replace('"$(', " ") if m else ""
-        if m and "|" not in line and before.count('"') % 2 == 0 and before.count("'") % 2 == 0:
+        # argument, and never when the line pipes into something.
+        if m and "|" not in line and outside_quotes(line[:m.start()]):
             # The command the heredoc belongs to: the part of the line after
             # the last ; or & before the <<.
             segment = re.split(r"[;&]", line[:m.start()])[-1].split()
@@ -87,21 +106,31 @@ def drop_text_heredocs(text):
     return "\n".join(out)
 
 
-def unquote(text):
-    """Drop quotes and backslashes the way the shell would, and blank out
-    separators inside quotes so they don't cut a command in two."""
+def split_everywhere(text):
+    """Reading 1: every separator counts, quoted or not, as it would once a
+    quoted `bash -c` script runs. Quotes and backslashes are dropped."""
+    return re.sub(r"[\"'\\]", "", text)
+
+
+def join_quoted(text):
+    """Reading 2: separators inside quotes or after a backslash are part of a
+    word (a file named ';'), so they don't cut the command in two. Quotes and
+    backslashes are dropped everywhere, single quotes included, because a
+    quoted script may be read again by an inner shell."""
     out, quote, i = [], None, 0
     while i < len(text):
         c = text[i]
-        if c == "\\" and quote != "'":
-            if i + 1 < len(text):
-                out.append(text[i + 1])
+        if c == "\\":
+            nxt = text[i + 1] if i + 1 < len(text) else ""
+            out.append(" " if nxt in ";&|\n" else nxt)
             i += 2
             continue
         if quote and c == quote:
             quote = None
         elif not quote and c in "'\"":
             quote = c
+        elif c in "'\"":
+            pass
         elif quote and c in ";&|\n":
             out.append(" ")
         else:
@@ -110,16 +139,20 @@ def unquote(text):
     return "".join(out)
 
 
-def text_deletes(text):
-    # The shell removes a backslash-newline entirely, joining the two lines.
-    text = re.sub(r"\\\n", "", text)
-    text = drop_text_heredocs(text)
-    text = unquote(text)
+def reading_deletes(text):
     text = re.sub(r"\d*[<>]+&?|\$\(|[()`{}]", " ", text)
     commands = [c.split() for c in re.split(r"[;&|\n]", text)]
     if not any(os.path.basename(w) in DOCKER_WORDS for c in commands for w in c):
         return False
     return any(command_deletes(c) for c in commands)
+
+
+def text_deletes(text):
+    # The shell removes a backslash-newline entirely, joining the two lines.
+    text = re.sub(r"\\\n", "", text)
+    text = drop_text_heredocs(text)
+    # Refuse if either reading finds a delete: failing closed is the point.
+    return reading_deletes(split_everywhere(text)) or reading_deletes(join_quoted(text))
 
 
 def main():

@@ -8,6 +8,7 @@ require_relative "../lib/dev_boxer/modules/07_claude"
 class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
   HOOK = File.join(TEMPLATES_DIR, "claude-hooks", "partial-clone-guard.py")
   SECRET_HOOK = File.join(TEMPLATES_DIR, "claude-hooks", "no-secret-print.py")
+  VOLUME_HOOK = File.join(TEMPLATES_DIR, "claude-hooks", "no-docker-volume-delete.py")
   # Run fixtures and the hook against the temp repos only, even when the
   # suite itself runs inside a git hook.
   CLEAN_GIT_ENV = %w[GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_CONFIG]
@@ -36,9 +37,11 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
         "other-hook",
         "python3 #{home}/.claude/hooks/partial-clone-guard.py",
         "python3 #{home}/.claude/hooks/no-secret-print.py",
+        "python3 #{home}/.claude/hooks/no-docker-volume-delete.py",
       ], commands
       assert File.executable?("#{home}/.claude/hooks/partial-clone-guard.py")
       assert File.executable?("#{home}/.claude/hooks/no-secret-print.py")
+      assert File.executable?("#{home}/.claude/hooks/no-docker-volume-delete.py")
       assert_includes @log_io.string, "already configured"
     end
   end
@@ -154,7 +157,39 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_nil secret_decision(%(sed -e 's/^A=.*/A=b/' "$S/.env" > "$D/.env"))
   end
 
+  def test_volume_guard_denies_deleting_docker_volumes
+    skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
+    assert_equal "deny", volume_decision("docker volume prune -f")
+    assert_equal "deny", volume_decision("docker volume rm app_db")
+    assert_equal "deny", volume_decision("docker volume remove app_db")
+    assert_equal "deny", volume_decision("docker system prune -a --volumes")
+    assert_equal "deny", volume_decision("docker compose -f ci.yml down -v")
+    assert_equal "deny", volume_decision("docker compose down --volumes --remove-orphans")
+    assert_equal "deny", volume_decision("docker-compose down -tv 5")
+    assert_equal "deny", volume_decision("docker rm -fv web")
+    assert_equal "deny", volume_decision("cd app && docker volume prune")
+
+    assert_nil volume_decision("docker compose down")
+    assert_nil volume_decision("docker compose down --remove-orphans")
+    assert_nil volume_decision("docker image prune -a")
+    assert_nil volume_decision("docker builder prune -f")
+    assert_nil volume_decision("docker system prune -a")
+    assert_nil volume_decision("docker volume ls")
+    assert_nil volume_decision("docker rm -f web")
+    assert_nil volume_decision("docker compose down && docker ps -v")
+    assert_nil volume_decision("git commit -F - <<'EOF'\nBlock docker volume prune\nEOF\ngit push")
+    assert_equal "deny", volume_decision("bash <<EOF\ndocker volume prune -f\nEOF")
+    assert_equal "deny", volume_decision("git commit -F - <<'EOF'\nmsg\nEOF\ndocker volume rm x")
+  end
+
   private
+
+  def volume_decision(command)
+    input = JSON.generate("tool_name" => "Bash", "tool_input" => { "command" => command })
+    out, status = Open3.capture2("python3", VOLUME_HOOK, stdin_data: input)
+    assert status.success?
+    out.strip.empty? ? nil : JSON.parse(out)["hookSpecificOutput"]["permissionDecision"]
+  end
 
   def run_secret_hook(command)
     input = JSON.generate("tool_name" => "Bash", "tool_input" => { "command" => command })

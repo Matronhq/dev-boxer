@@ -46,7 +46,14 @@ module DevBoxer
         info "Installing Node.js #{NODE_MAJOR} LTS"
         shell.sh!("curl -fsSL https://deb.nodesource.com/setup_#{NODE_MAJOR}.x | bash -")
         shell.apt_install("nodejs")
-        ok "Node.js installed"
+        # The pipe above has no pipefail: a failed download feeds bash an
+        # empty script and still exits 0, and apt then reinstalls the old
+        # major. Check what actually got installed.
+        installed = shell.sh!("node --version").strip
+        unless installed.start_with?("v#{NODE_MAJOR}.")
+          raise Shell::Error, "expected Node.js #{NODE_MAJOR} after install, found #{installed}"
+        end
+        ok "Node.js #{installed} installed"
       end
 
       def install_python

@@ -9,17 +9,22 @@ may prune images and build cache, but never volumes. This blocks:
   docker compose down / rm with -v or --volumes (also docker-compose)
   docker rm / docker container rm with -v or --volumes
 
-It fails closed. Quotes and backslashes are dropped and the text is split
-only at command separators (; & | ( ) ` $( and new lines), then every
-`docker` or `docker-compose` word is checked, wherever it sits in a command.
-So wrappers (sudo -u x, timeout -s KILL 5), shell keywords, redirections,
-`bash -lc "..."` and `$(...)` don't hide a delete. The price is that plain
-text naming such a command (a commit message, a grep pattern) is refused
-too; the deny message says how to pass such text from a file instead.
+It fails closed and does not try to parse shell or Docker options. Quotes,
+backslashes, redirections and substitution brackets are dropped, the text
+is cut into commands only at ; & | and new lines, and then, if the command
+text mentions docker at all:
+  - any command with the words `volume prune|rm|remove` is refused;
+  - any command with `system prune` and a --volumes flag is refused;
+  - any command where `docker`, `docker-compose` or `compose` comes before
+    `rm` or `down`, which is followed by a -v / --volumes flag, is refused.
+So option values, wrappers, shell keywords, `bash -lc "..."` and `$(...)`
+don't hide a delete. The price is that plain text naming such a command (a
+commit message, a grep pattern) is refused too; the deny message says how
+to pass such text from a file instead.
 
 The one exemption: the body of a quoted heredoc (<<'EOF') read by git or gh,
-the usual way to pass a commit message or PR body, when nothing else on the
-opening line takes input from a pipe.
+the usual way to pass a commit message or PR body, when the opening line
+has no pipe.
 
 This guards against mistakes, not against someone set on getting round it:
 it reads the command text, not scripts the command runs, and can't see
@@ -30,51 +35,31 @@ import os
 import re
 import sys
 
-DOCKER_VALUE_OPTS = {"-c", "--context", "-H", "--host", "--config", "-l", "--log-level",
-                     "--tlscacert", "--tlscert", "--tlskey"}
-COMPOSE_VALUE_OPTS = {"-f", "--file", "-p", "--project-name", "--env-file", "--profile",
-                      "--project-directory", "--ansi", "--progress", "--parallel"}
 # Commands that read a heredoc as text (a commit message or PR body), never as commands.
 TEXT_READERS = {"git", "gh"}
+DOCKER_WORDS = {"docker", "docker-compose"}
 
 
-def removes_volumes(flags):
-    for f in flags:
-        if f == "--volumes" or (f.startswith("--volumes=") and f.split("=", 1)[1].lower() != "false"):
+def is_volumes_flag(f):
+    if f == "--volumes" or (f.startswith("--volumes=") and f.split("=", 1)[1].lower() != "false"):
+        return True
+    return f.startswith("-") and not f.startswith("--") and "v" in f[1:]
+
+
+def command_deletes(words):
+    names = [os.path.basename(w) for w in words]
+    for i in range(len(words) - 1):
+        if words[i] == "volume" and words[i + 1] in ("prune", "rm", "remove"):
             return True
-        if f.startswith("-") and not f.startswith("--") and "v" in f[1:]:
+        if words[i] == "system" and words[i + 1] == "prune" and any(
+                w.startswith("--volumes") and is_volumes_flag(w) for w in words[i + 2:]):
             return True
-    return False
-
-
-def skip_options(words, value_opts):
-    i = 0
-    while i < len(words) and words[i].startswith("-"):
-        i += 2 if words[i] in value_opts else 1
-    return words[i:]
-
-
-def compose_deletes(words):
-    words = skip_options(words, COMPOSE_VALUE_OPTS)
-    return bool(words) and words[0] in ("down", "rm") and removes_volumes(words[1:])
-
-
-def docker_deletes(words):
-    words = skip_options(words, DOCKER_VALUE_OPTS)
-    if not words:
-        return False
-    sub, rest = words[0], words[1:]
-    if sub == "volume":
-        return bool(rest) and rest[0] in ("prune", "rm", "remove")
-    if sub == "system":
-        return bool(rest) and rest[0] == "prune" and removes_volumes(
-            [f for f in rest[1:] if f.startswith("--")])
-    if sub == "container" and rest and rest[0] == "rm":
-        return removes_volumes(rest[1:])
-    if sub == "rm":
-        return removes_volumes(rest)
-    if sub == "compose":
-        return compose_deletes(rest)
+    docker_seen = False
+    for i, name in enumerate(names):
+        if name in DOCKER_WORDS or name == "compose":
+            docker_seen = True
+        elif docker_seen and words[i] in ("rm", "down") and any(is_volumes_flag(w) for w in words[i + 1:]):
+            return True
     return False
 
 
@@ -102,16 +87,11 @@ def text_deletes(text):
     text = re.sub(r"\\\n", " ", text)
     text = drop_text_heredocs(text)
     text = re.sub(r"[\"'\\]", "", text)
-    text = re.sub(r"\d*[<>]+&?", " ", text)
-    for segment in re.split(r"\$\(|[;&|()`\n{}]", text):
-        words = segment.split()
-        for i, w in enumerate(words):
-            name = os.path.basename(w)
-            if name == "docker" and docker_deletes(words[i + 1:]):
-                return True
-            if name == "docker-compose" and compose_deletes(words[i + 1:]):
-                return True
-    return False
+    text = re.sub(r"\d*[<>]+&?|\$\(|[()`{}]", " ", text)
+    commands = [c.split() for c in re.split(r"[;&|\n]", text)]
+    if not any(os.path.basename(w) in DOCKER_WORDS for c in commands for w in c):
+        return False
+    return any(command_deletes(c) for c in commands)
 
 
 def main():

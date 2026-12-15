@@ -159,4 +159,57 @@ class DevToolsModuleTest < Minitest::Test
   def test_base_packages_include_qrencode
     assert_includes DevBoxer::Modules::DevTools::BASE_PACKAGES, "qrencode"
   end
+
+  # after_install is what `node --version` reports once apt has run.
+  def node_install_commands(installed_version, after_install: "v26.15.0")
+    recorded = []
+    apt_ran = false
+    shell = DevBoxer::Shell.new(runner: ->(cmd, _opts = {}) {
+      recorded << cmd
+      apt_ran = true if cmd.include?("apt-get install")
+      if cmd.include?("command -v node")
+        [!installed_version.nil?, "", ""]
+      elsif cmd == "node --version"
+        [true, "#{apt_ran ? after_install : installed_version}\n", ""]
+      else
+        [true, "", ""]
+      end
+    })
+    mod = DevBoxer::Modules::DevTools.new(
+      config: DevBoxer::Config.from_hash("user" => { "name" => "dev" }),
+      log: DevBoxer::Log.new(io: StringIO.new, color: false),
+      shell: shell,
+    )
+    mod.send(:install_node)
+    recorded
+  end
+
+  def test_installs_node_26_from_nodesource_on_a_fresh_box
+    recorded = node_install_commands(nil)
+    assert_includes recorded, "curl -fsSL https://deb.nodesource.com/setup_26.x | bash -"
+    assert(recorded.any? { |c| c.include?("apt-get install") && c.include?("nodejs") })
+  end
+
+  def test_moves_a_node_22_box_to_node_26
+    recorded = node_install_commands("v22.23.4")
+    assert_includes recorded, "curl -fsSL https://deb.nodesource.com/setup_26.x | bash -"
+    assert(recorded.any? { |c| c.include?("apt-get install") && c.include?("nodejs") })
+  end
+
+  def test_leaves_a_node_26_box_alone
+    recorded = node_install_commands("v26.15.0")
+    refute(recorded.any? { |c| c.include?("nodesource") || c.include?("apt-get install") })
+  end
+
+  def test_a_version_containing_26_elsewhere_is_not_node_26
+    recorded = node_install_commands("v22.26.0")
+    assert_includes recorded, "curl -fsSL https://deb.nodesource.com/setup_26.x | bash -"
+  end
+
+  def test_fails_when_the_install_leaves_another_major
+    error = assert_raises(DevBoxer::Shell::Error) do
+      node_install_commands("v22.23.4", after_install: "v22.23.4")
+    end
+    assert_includes error.message, "expected Node.js 26"
+  end
 end

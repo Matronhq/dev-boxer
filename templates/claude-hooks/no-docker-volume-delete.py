@@ -94,7 +94,9 @@ def drop_text_heredocs(text):
         m = re.search(r"<<-?\s*(['\"])(\w+)\1", line)
         # Only a real heredoc operator counts, not "<<'EOF'" quoted as an
         # argument, and never when the line pipes into something.
-        if m and "|" not in line and outside_quotes(line[:m.start()]):
+        # Quote state carries over from earlier lines (a quoted argument can
+        # span lines), so read everything kept so far up to the marker.
+        if m and "|" not in line and outside_quotes("\n".join(out[:-1] + [line[:m.start()]])):
             # The command the heredoc belongs to: the part of the line after
             # the last ; or & before the <<.
             segment = re.split(r"[;&]", line[:m.start()])[-1].split()
@@ -120,6 +122,11 @@ def join_quoted(text):
     out, quote, i = [], None, 0
     while i < len(text):
         c = text[i]
+        if c == "\\" and quote == "'":
+            # Literal inside single quotes for this shell: drop it, but it
+            # escapes nothing, so the next quote still closes the word.
+            i += 1
+            continue
         if c == "\\":
             nxt = text[i + 1] if i + 1 < len(text) else ""
             out.append(" " if nxt in ";&|\n" else nxt)

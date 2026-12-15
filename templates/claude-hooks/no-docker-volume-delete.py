@@ -9,33 +9,42 @@ may prune images and build cache, but never volumes. This blocks:
   docker compose down / rm with -v or --volumes (also docker-compose)
   docker rm / docker container rm with -v or --volumes
 
-The command is split into words the way a shell would (quotes, backslash
-line continuations, ; && || |), so text that is only an argument, such as
-a commit message, does not count, while Docker's global options, quoted
-words and `bash -c` / `sh -c` strings are still looked through.
+It fails closed. Quotes and backslashes are dropped and the text is split
+only at command separators (; & | ( ) ` $( and new lines), then every
+`docker` or `docker-compose` word is checked, wherever it sits in a command.
+So wrappers (sudo -u x, timeout -s KILL 5), shell keywords, redirections,
+`bash -lc "..."` and `$(...)` don't hide a delete. The price is that plain
+text naming such a command (a commit message, a grep pattern) is refused
+too; the deny message says how to pass such text from a file instead.
+
+The one exemption: the body of a quoted heredoc (<<'EOF') read by git or gh,
+the usual way to pass a commit message or PR body, when nothing else on the
+opening line takes input from a pipe.
+
+This guards against mistakes, not against someone set on getting round it:
+it reads the command text, not scripts the command runs, and can't see
+through variables (D=docker; $D ...).
 """
 import json
 import os
 import re
-import shlex
 import sys
 
-# Docker and Compose global options that take a value as the next word.
 DOCKER_VALUE_OPTS = {"-c", "--context", "-H", "--host", "--config", "-l", "--log-level",
                      "--tlscacert", "--tlscert", "--tlskey"}
 COMPOSE_VALUE_OPTS = {"-f", "--file", "-p", "--project-name", "--env-file", "--profile",
                       "--project-directory", "--ansi", "--progress", "--parallel"}
-# Words that run the rest of the line as a command.
-WRAPPERS = {"sudo", "env", "nohup", "time", "nice", "ionice", "timeout", "exec", "command", "xargs"}
-SHELLS = {"bash", "sh", "zsh", "dash"}
-# A quoted heredoc fed to one of these is text (a message or a file), not commands.
-TEXT_CONSUMERS = {"git", "gh", "cat", "tee"}
+# Commands that read a heredoc as text (a commit message or PR body), never as commands.
+TEXT_READERS = {"git", "gh"}
 
 
 def removes_volumes(flags):
-    return any(f == "--volumes" or f == "--volumes=true"
-               or (f.startswith("-") and not f.startswith("--") and "v" in f[1:])
-               for f in flags)
+    for f in flags:
+        if f == "--volumes" or (f.startswith("--volumes=") and f.split("=", 1)[1].lower() != "false"):
+            return True
+        if f.startswith("-") and not f.startswith("--") and "v" in f[1:]:
+            return True
+    return False
 
 
 def skip_options(words, value_opts):
@@ -58,7 +67,8 @@ def docker_deletes(words):
     if sub == "volume":
         return bool(rest) and rest[0] in ("prune", "rm", "remove")
     if sub == "system":
-        return bool(rest) and rest[0] == "prune" and "--volumes" in rest
+        return bool(rest) and rest[0] == "prune" and removes_volumes(
+            [f for f in rest[1:] if f.startswith("--")])
     if sub == "container" and rest and rest[0] == "rm":
         return removes_volumes(rest[1:])
     if sub == "rm":
@@ -68,73 +78,39 @@ def docker_deletes(words):
     return False
 
 
-def command_deletes(words, depth=0):
-    while words and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
-        words = words[1:]
-    while words and os.path.basename(words[0]) in WRAPPERS:
-        words = words[1:]
-        while words and (words[0].startswith("-") or re.match(r"^[A-Za-z_]\w*=", words[0])
-                         or re.match(r"^\d+[smhd]?$", words[0])):
-            words = words[1:]
-    if not words:
-        return False
-    name = os.path.basename(words[0])
-    if name in SHELLS and "-c" in words and depth < 3:
-        i = words.index("-c")
-        return i + 1 < len(words) and text_deletes(words[i + 1], depth + 1)
-    if name == "docker":
-        return docker_deletes(words[1:])
-    if name == "docker-compose":
-        return compose_deletes(words[1:])
-    return False
-
-
-def split_commands(text):
-    lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|()")
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    commands, current = [], []
-    for tok in lexer:
-        if tok and set(tok) <= set(";&|()"):
-            commands.append(current)
-            current = []
-        else:
-            current.append(tok)
-    commands.append(current)
-    return commands
-
-
 def drop_text_heredocs(text):
-    """Remove the bodies of quoted heredocs that feed text to git, gh, cat or tee.
-
-    Only the body lines go; the line that opens the heredoc is kept, so a
-    command chained after it is still checked.
-    """
+    """Drop the body of a quoted heredoc that git or gh reads as a message."""
     lines = text.split("\n")
     out, i = [], 0
     while i < len(lines):
         line = lines[i]
         out.append(line)
         m = re.search(r"<<-?\s*(['\"])(\w+)\1", line)
-        if m:
-            first = line.split()[0] if line.split() else ""
+        if m and "|" not in line:
+            # The command the heredoc belongs to: the part of the line after
+            # the last ; or & before the <<.
+            segment = re.split(r"[;&]", line[:m.start()])[-1].split()
+            reader = os.path.basename(segment[0]) if segment else ""
             end = next((j for j in range(i + 1, len(lines)) if lines[j].strip() == m.group(2)), None)
-            if end is not None and os.path.basename(first) in TEXT_CONSUMERS:
+            if end is not None and reader in TEXT_READERS:
                 i = end
         i += 1
     return "\n".join(out)
 
 
-def text_deletes(text, depth=0):
+def text_deletes(text):
     text = re.sub(r"\\\n", " ", text)
     text = drop_text_heredocs(text)
-    for line in text.split("\n"):
-        try:
-            commands = split_commands(line)
-        except ValueError:
-            commands = [c.split() for c in re.split(r"&&|\|\||[;|]", line)]
-        if any(command_deletes(c, depth) for c in commands):
-            return True
+    text = re.sub(r"[\"'\\]", "", text)
+    text = re.sub(r"\d*[<>]+&?", " ", text)
+    for segment in re.split(r"\$\(|[;&|()`\n{}]", text):
+        words = segment.split()
+        for i, w in enumerate(words):
+            name = os.path.basename(w)
+            if name == "docker" and docker_deletes(words[i + 1:]):
+                return True
+            if name == "docker-compose" and compose_deletes(words[i + 1:]):
+                return True
     return False
 
 
@@ -152,7 +128,9 @@ def main():
                     "Blocked: clean-ups on this box never prune or delete Docker volumes. "
                     "They hold databases and uploads, sometimes other sessions'. Remove only "
                     "your own named containers and networks; images and build cache may be "
-                    "pruned. If a volume really has to go, ask the box's owner."
+                    "pruned. If a volume really has to go, ask the box's owner. If the command "
+                    "only mentions this as text (a commit message, a search), write the text "
+                    "to a file with the Write tool and pass the file instead."
                 ),
             }
         }))

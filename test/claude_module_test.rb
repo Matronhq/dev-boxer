@@ -178,8 +178,19 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_nil volume_decision("docker rm -f web")
     assert_nil volume_decision("docker compose down && docker ps -v")
     assert_nil volume_decision("git commit -F - <<'EOF'\nBlock docker volume prune\nEOF\ngit push")
+    assert_nil volume_decision("git commit -m 'Block docker volume prune'")
+    assert_nil volume_decision(%(gh pr create --body "docker volume rm is refused"))
     assert_equal "deny", volume_decision("bash <<EOF\ndocker volume prune -f\nEOF")
+    assert_equal "deny", volume_decision("bash <<'EOF'\ndocker volume prune -f\nEOF")
     assert_equal "deny", volume_decision("git commit -F - <<'EOF'\nmsg\nEOF\ndocker volume rm x")
+    assert_equal "deny", volume_decision("cat <<'EOF' > msg && docker volume prune -f\nmsg\nEOF")
+    assert_equal "deny", volume_decision("docker volume \\\n  prune -f")
+    assert_equal "deny", volume_decision("docker --context box-a volume prune -f")
+    assert_equal "deny", volume_decision("docker -H ssh://alice@box-b --debug volume rm app_db")
+    assert_equal "deny", volume_decision(%(docker "volume" 'prune'))
+    assert_equal "deny", volume_decision("docker compose -p app rm -fsv")
+    assert_equal "deny", volume_decision("sudo docker volume prune")
+    assert_equal "deny", volume_decision(%(bash -c "docker volume prune -f"))
   end
 
   private

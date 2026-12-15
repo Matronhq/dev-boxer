@@ -68,20 +68,28 @@ def command_deletes(words):
 
 def outside_quotes(prefix):
     """True if the shell would be outside any quotes at the end of prefix.
-    "$( starts a substitution, where a heredoc is real."""
-    prefix = prefix.replace('"$(', " ")
-    quote, i = None, 0
+    Inside a $( ) substitution, even one in double quotes, a heredoc is real,
+    and a finished substitution leaves the quote state it started in."""
+    stack, i = [], 0
     while i < len(prefix):
-        c = prefix[i]
-        if c == "\\" and quote != "'":
-            i += 2
-            continue
-        if quote and c == quote:
-            quote = None
-        elif not quote and c in "'\"":
-            quote = c
+        c, top = prefix[i], (stack[-1] if stack else None)
+        if top == "'":
+            if c == "'":
+                stack.pop()
+        elif c == "\\":
+            i += 1
+        elif prefix.startswith("$(", i):
+            stack.append("(")
+            i += 1
+        elif top == '"':
+            if c == '"':
+                stack.pop()
+        elif c in "'\"(":
+            stack.append(c)
+        elif c == ")" and top == "(":
+            stack.pop()
         i += 1
-    return quote is None
+    return not any(s in "'\"" for s in stack[-1:])
 
 
 def drop_text_heredocs(text):

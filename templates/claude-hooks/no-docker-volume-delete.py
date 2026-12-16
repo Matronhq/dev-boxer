@@ -65,55 +65,93 @@ def command_deletes(words):
     return False
 
 
-SIMPLE_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
-                  "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+SIMPLE_ESCAPES = {"a": 7, "b": 8, "e": 27, "E": 27, "f": 12, "n": 10, "r": 13, "t": 9,
+                  "v": 11, "\\": 92, "'": 39, '"': 34, "?": 63}
+HEX = b"0123456789abcdefABCDEF"
+
+
+def utf8_bytes(v):
+    """Encode a code point the way Bash does: plain UTF-8 bit packing, also
+    past U+10FFFF; values of 0x80000000 and up are dropped."""
+    if v >= 0x80000000:
+        return b""
+    if v < 0x80:
+        return bytes([v])
+    for size, limit in ((2, 0x800), (3, 0x10000), (4, 0x200000), (5, 0x4000000), (6, 0x80000000)):
+        if v < limit:
+            out = []
+            for _ in range(size - 1):
+                out.insert(0, 0x80 | (v & 0x3F))
+                v >>= 6
+            lead = (0xFF << (8 - size)) & 0xFF
+            return bytes([lead | v] + out)
+    return b""
 
 
 def decode_ansi_c(body):
-    r"""Decode the inside of a $'...' word with Bash's rules: \nnn is one to
-    three octal digits, \xHH one or two hex digits, \uHHHH one to four,
-    \UHHHHHHHH one to eight, \cX a control character, and the word ends at
-    the first NUL. Unknown escapes stay as they are."""
-    out, i = [], 0
-    while i < len(body):
-        c = body[i]
-        if c != "\\" or i + 1 >= len(body):
+    r"""Decode the inside of a $'...' word with Bash's rules, byte by byte:
+    \nnn is one to three octal digits, \xHH one or two hex digits (or any
+    number in \x{...}), \uHHHH one to four, \UHHHHHHHH one to eight, \cX
+    takes the next byte, and the word ends at the first NUL. Unknown escapes
+    stay as they are."""
+    raw = body.encode("utf-8", "surrogateescape")
+    out, i = bytearray(), 0
+    while i < len(raw):
+        c = raw[i]
+        if c != 92 or i + 1 >= len(raw):
             out.append(c)
             i += 1
             continue
-        n = body[i + 1]
+        n = chr(raw[i + 1])
         if n in SIMPLE_ESCAPES:
             out.append(SIMPLE_ESCAPES[n])
             i += 2
         elif n in "01234567":
-            digits = re.match(r"[0-7]{1,3}", body[i + 1:]).group()
-            out.append(chr(int(digits, 8) & 0xFF))
-            i += 1 + len(digits)
+            j = i + 1
+            while j < len(raw) and j < i + 4 and chr(raw[j]) in "01234567":
+                j += 1
+            out.append(int(raw[i + 1:j], 8) & 0xFF)
+            i = j
+        elif n == "x" and raw[i + 2:i + 3] == b"{":
+            j = i + 3
+            while j < len(raw) and raw[j] in HEX:
+                j += 1
+            out.append(int(raw[i + 3:j] or b"0", 16) & 0xFF)
+            i = j + 1 if raw[j:j + 1] == b"}" else j
         elif n in "xuU":
             most = {"x": 2, "u": 4, "U": 8}[n]
-            m = re.match(r"[0-9A-Fa-f]{1,%d}" % most, body[i + 2:])
-            if m:
-                out.append(chr(min(int(m.group(), 16), 0x10FFFF)))
-                i += 2 + len(m.group())
+            j = i + 2
+            while j < len(raw) and j < i + 2 + most and raw[j] in HEX:
+                j += 1
+            if j == i + 2:
+                out += raw[i:i + 2]
             else:
-                out.append("\\" + n)
-                i += 2
-        elif n == "c" and i + 2 < len(body):
-            x = body[i + 2]
-            out.append("\x7f" if x == "?" else chr(ord(x) & 0x1F))
+                v = int(raw[i + 2:j], 16)
+                out += bytes([v]) if n == "x" else utf8_bytes(v)
+            i = j
+        elif n == "c" and i + 2 < len(raw):
+            x = raw[i + 2]
+            out.append(0x7F if x == 63 else x & 0x1F)
             i += 3
         else:
-            out.append("\\" + n)
+            out += raw[i:i + 2]
             i += 2
-    return "".join(out).split("\0", 1)[0]
+    return bytes(out).split(b"\0", 1)[0].decode("utf-8", "replace")
 
 
-def expand_ansi_c(text):
+def expand_ansi_c(text, variant=0):
     r"""Read $'...' words as Bash does ($'vol\x75me' is volume) and drop the
     $ before a $"..." word. Inside double quotes $' is literal, so callers
-    check the text both with and without this expansion."""
+    check the text both with and without this expansion. As a safety net
+    for Bash quirks, variant 1 also removes every unprintable character a
+    word decodes to, and variant 2 ends the word at the first one."""
     def decode(m):
-        return "'" + decode_ansi_c(m.group(1)).replace("'", "") + "'"
+        word = decode_ansi_c(m.group(1))
+        if variant == 1:
+            word = "".join(ch for ch in word if ch.isprintable())
+        elif variant == 2:
+            word = re.split(r"[^\x20-\x7e]", word, maxsplit=1)[0]
+        return "'" + word.replace("'", "") + "'"
     text = re.sub(r"\$'((?:[^'\\]|\\.)*)'", decode, text)
     return re.sub(r"\$(?=\")", "", text)
 
@@ -168,7 +206,7 @@ def text_deletes(text):
     # The shell removes a backslash-newline entirely, joining the two lines.
     text = re.sub(r"\\\n", "", text)
     # $'...' is expanded only outside double quotes, so check both versions.
-    return readings_delete(text) or readings_delete(expand_ansi_c(text))
+    return readings_delete(text) or any(readings_delete(expand_ansi_c(text, v)) for v in (0, 1, 2))
 
 
 def readings_delete(text):

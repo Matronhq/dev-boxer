@@ -65,6 +65,20 @@ def command_deletes(words):
     return False
 
 
+def expand_ansi_c(text):
+    """Read $'...' words as Bash does ($'vol\\x75me' is volume) and drop the
+    $ before a $"..." word, so neither hides a word from the readings."""
+    def decode(m):
+        body = m.group(1)
+        try:
+            body = body.encode("latin-1", "backslashreplace").decode("unicode_escape")
+        except (UnicodeDecodeError, ValueError):
+            body = body.replace("\\", "")
+        return "'" + body.replace("'", "") + "'"
+    text = re.sub(r"\$'((?:[^'\\]|\\.)*)'", decode, text)
+    return re.sub(r"\$(?=\")", "", text)
+
+
 def split_everywhere(text):
     """Reading 1: every separator counts, quoted or not, as it would once a
     quoted `bash -c` script runs. Quotes and backslashes are dropped."""
@@ -114,6 +128,7 @@ def reading_deletes(text):
 def text_deletes(text):
     # The shell removes a backslash-newline entirely, joining the two lines.
     text = re.sub(r"\\\n", "", text)
+    text = expand_ansi_c(text)
     # Refuse if any reading finds a delete: failing closed is the point.
     # The quote-aware reading runs over the whole text and again line by
     # line, so a stray quote (an apostrophe in a heredoc message) can't flip

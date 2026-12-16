@@ -206,7 +206,14 @@ def text_deletes(text):
     # The shell removes a backslash-newline entirely, joining the two lines.
     text = re.sub(r"\\\n", "", text)
     # $'...' is expanded only outside double quotes, so check both versions.
-    return readings_delete(text) or any(readings_delete(expand_ansi_c(text, v)) for v in (0, 1, 2))
+    # A script quoted for an inner shell (bash -c "...") has its escapes
+    # doubled, so also check the text with one and two layers of
+    # double-quote escaping removed.
+    layers = [text]
+    for _ in range(2):
+        layers.append(re.sub(r'\\([\\"$`])', r"\1", layers[-1]))
+    return any(readings_delete(t) or any(readings_delete(expand_ansi_c(t, v)) for v in (0, 1, 2))
+               for t in dict.fromkeys(layers))
 
 
 def readings_delete(text):

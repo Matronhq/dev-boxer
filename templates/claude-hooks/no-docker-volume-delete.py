@@ -202,6 +202,43 @@ def reading_deletes(text):
     return any(command_deletes(c) for c in commands)
 
 
+def unescape_double_quoted(text):
+    r"""Remove one layer of escaping the way the shell does inside double
+    quotes (\\ \" \$ \` become \ " $ `), and only there: text outside double
+    quotes, in single quotes or in $'...' keeps its backslashes."""
+    out, quote, i = [], None, 0
+    while i < len(text):
+        c = text[i]
+        if quote == '"':
+            if c == "\\" and i + 1 < len(text) and text[i + 1] in '\\"$`':
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                quote = None
+        elif quote in ("'", "$'"):
+            if quote == "$'" and c == "\\" and i + 1 < len(text):
+                out.append(text[i:i + 2])
+                i += 2
+                continue
+            if c == "'":
+                quote = None
+        elif c == "\\" and i + 1 < len(text):
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        elif text.startswith("$'", i):
+            quote = "$'"
+            out.append("$'")
+            i += 2
+            continue
+        elif c in "'\"":
+            quote = c
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def text_deletes(text):
     # The shell removes a backslash-newline entirely, joining the two lines.
     text = re.sub(r"\\\n", "", text)
@@ -211,7 +248,7 @@ def text_deletes(text):
     # double-quote escaping removed.
     layers = [text]
     for _ in range(2):
-        layers.append(re.sub(r'\\([\\"$`])', r"\1", layers[-1]))
+        layers.append(unescape_double_quoted(layers[-1]))
     return any(readings_delete(t) or any(readings_delete(expand_ansi_c(t, v)) for v in (0, 1, 2))
                for t in dict.fromkeys(layers))
 

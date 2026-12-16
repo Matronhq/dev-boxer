@@ -32,8 +32,11 @@ module DevBoxer
       #   old file version it touches and can fill the disk;
       # - no-secret-print.py stops commands that would print a secret (an
       #   .env file, the environment, docker compose config) into the
-      #   transcript, and points at the safe forms.
-      GUARD_HOOKS = %w[partial-clone-guard.py no-secret-print.py].freeze
+      #   transcript, and points at the safe forms;
+      # - no-docker-volume-delete.py stops commands that delete Docker volumes
+      #   (volume prune/rm, system prune --volumes, compose down -v), which
+      #   hold databases and uploads other sessions may still be using.
+      GUARD_HOOKS = %w[partial-clone-guard.py no-secret-print.py no-docker-volume-delete.py].freeze
 
       def run
         section "Claude Code"

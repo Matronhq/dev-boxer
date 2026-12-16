@@ -239,6 +239,11 @@ def unescape_double_quoted(text):
     return "".join(out)
 
 
+def unescape_everywhere(text):
+    r"""Remove one layer of \\ \" \$ \` escapes wherever they are."""
+    return re.sub(r'\\([\\"$`])', r"\1", text)
+
+
 def text_deletes(text):
     # The shell removes a backslash-newline entirely, joining the two lines.
     text = re.sub(r"\\\n", "", text)
@@ -246,11 +251,14 @@ def text_deletes(text):
     # A script quoted for an inner shell (bash -c "...") has its escapes
     # doubled, so also check the text with one and two layers of
     # double-quote escaping removed.
-    layers = [text]
+    # Two ways, failing closed: only inside double quotes (exact for plain
+    # quoting), and everywhere (as backticks, unquoted heredocs and
+    # substitutions inside quotes also do).
+    layers = {text}
     for _ in range(2):
-        layers.append(unescape_double_quoted(layers[-1]))
+        layers |= {f(t) for t in layers for f in (unescape_double_quoted, unescape_everywhere)}
     return any(readings_delete(t) or any(readings_delete(expand_ansi_c(t, v)) for v in (0, 1, 2))
-               for t in dict.fromkeys(layers))
+               for t in layers)
 
 
 def readings_delete(text):

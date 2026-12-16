@@ -244,10 +244,15 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", volume_decision(%q{bash -c "docker \$'vol\\x75me' prune -f"})
     assert_equal "deny", volume_decision(%q{bash -c "bash -c \"docker \\\$'vol\\\\x75me' prune -f\""})
     assert_equal "deny", volume_decision(%q{bash -c "docker compose down \$'-\\x76'"})
-    # Escapes are removed only inside double quotes, as the shell does.
     assert_nil volume_decision(%q{docker volume ls --format $'\\x76' ; echo prune})
     assert_equal "deny", volume_decision(%q{docker compose down $'\\x2dv'})
-    assert_nil volume_decision(%q{docker compose down $'\\\\x2dv'})
+    # Escapes are also removed everywhere (backticks, unquoted heredocs,
+    # substitutions inside quotes): failing closed, so this harmless form is refused.
+    assert_equal "deny", volume_decision(%q{docker compose down $'\\\\x2dv'})
+    assert_equal "deny", volume_decision(%q{echo "$(bash -c "docker \$'vol\\x75me' prune -f")"})
+    assert_equal "deny", volume_decision("bash <<EOF\ndocker \\$'vol\\\\x75me' prune -f\nEOF")
+    assert_equal "deny", volume_decision("# it's fine\nbash -c \"docker \\$'vol\\\\x75me' prune -f\"")
+    assert_equal "deny", volume_decision(%q{echo `bash -c "docker \\$'vol\\\\x75me' prune -f"`})
     assert_equal "deny", volume_decision(%q{docker $'vo\UFFFFFFFFlume' prune -f})
     assert_equal "deny", volume_decision("docker $'volume\\cࠀjunk' prune -f")
     assert_equal "deny", volume_decision(%q{docker $'volume\x{}junk' prune -f})

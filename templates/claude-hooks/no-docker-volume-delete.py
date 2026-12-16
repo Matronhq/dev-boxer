@@ -65,16 +65,55 @@ def command_deletes(words):
     return False
 
 
+SIMPLE_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n",
+                  "r": "\r", "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
+
+
+def decode_ansi_c(body):
+    r"""Decode the inside of a $'...' word with Bash's rules: \nnn is one to
+    three octal digits, \xHH one or two hex digits, \uHHHH one to four,
+    \UHHHHHHHH one to eight, \cX a control character, and the word ends at
+    the first NUL. Unknown escapes stay as they are."""
+    out, i = [], 0
+    while i < len(body):
+        c = body[i]
+        if c != "\\" or i + 1 >= len(body):
+            out.append(c)
+            i += 1
+            continue
+        n = body[i + 1]
+        if n in SIMPLE_ESCAPES:
+            out.append(SIMPLE_ESCAPES[n])
+            i += 2
+        elif n in "01234567":
+            digits = re.match(r"[0-7]{1,3}", body[i + 1:]).group()
+            out.append(chr(int(digits, 8) & 0xFF))
+            i += 1 + len(digits)
+        elif n in "xuU":
+            most = {"x": 2, "u": 4, "U": 8}[n]
+            m = re.match(r"[0-9A-Fa-f]{1,%d}" % most, body[i + 2:])
+            if m:
+                out.append(chr(min(int(m.group(), 16), 0x10FFFF)))
+                i += 2 + len(m.group())
+            else:
+                out.append("\\" + n)
+                i += 2
+        elif n == "c" and i + 2 < len(body):
+            x = body[i + 2]
+            out.append("\x7f" if x == "?" else chr(ord(x) & 0x1F))
+            i += 3
+        else:
+            out.append("\\" + n)
+            i += 2
+    return "".join(out).split("\0", 1)[0]
+
+
 def expand_ansi_c(text):
-    """Read $'...' words as Bash does ($'vol\\x75me' is volume) and drop the
-    $ before a $"..." word, so neither hides a word from the readings."""
+    r"""Read $'...' words as Bash does ($'vol\x75me' is volume) and drop the
+    $ before a $"..." word. Inside double quotes $' is literal, so callers
+    check the text both with and without this expansion."""
     def decode(m):
-        body = m.group(1)
-        try:
-            body = body.encode("latin-1", "backslashreplace").decode("unicode_escape")
-        except (UnicodeDecodeError, ValueError):
-            body = body.replace("\\", "")
-        return "'" + body.replace("'", "") + "'"
+        return "'" + decode_ansi_c(m.group(1)).replace("'", "") + "'"
     text = re.sub(r"\$'((?:[^'\\]|\\.)*)'", decode, text)
     return re.sub(r"\$(?=\")", "", text)
 
@@ -128,7 +167,11 @@ def reading_deletes(text):
 def text_deletes(text):
     # The shell removes a backslash-newline entirely, joining the two lines.
     text = re.sub(r"\\\n", "", text)
-    text = expand_ansi_c(text)
+    # $'...' is expanded only outside double quotes, so check both versions.
+    return readings_delete(text) or readings_delete(expand_ansi_c(text))
+
+
+def readings_delete(text):
     # Refuse if any reading finds a delete: failing closed is the point.
     # The quote-aware reading runs over the whole text and again line by
     # line, so a stray quote (an apostrophe in a heredoc message) can't flip

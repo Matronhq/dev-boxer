@@ -62,7 +62,10 @@ module DevBoxer
       # installed package; apt leaves it alone when nothing newer is out.
       def upgrade_node_within_major(current)
         shell.apt_update
-        shell.sh!("DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade nodejs")
+        # NEEDRESTART_SUSPEND: Ubuntu's needrestart apt hook would otherwise
+        # restart every service running the replaced node binary, the bridge
+        # included, cutting its live sessions.
+        shell.sh!("NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade nodejs")
         installed = shell.sh!("node --version").strip
         if installed == current
           skip "Node.js #{current} is the newest #{NODE_MAJOR}.x release"

@@ -200,7 +200,7 @@ class DevToolsModuleTest < Minitest::Test
     recorded = node_install_commands("v26.15.0", after_install: "v26.15.1")
     refute(recorded.any? { |c| c.include?("nodesource") })
     assert_includes recorded, "apt-get update -qq"
-    assert_includes recorded, "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade nodejs"
+    assert_includes recorded, "NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade nodejs"
     assert_includes recorded, "systemctl restart matron-viewer"
     refute_includes recorded, "systemctl restart matron-bridge"
   end
@@ -208,7 +208,7 @@ class DevToolsModuleTest < Minitest::Test
   def test_a_node_26_box_on_the_newest_release_is_left_running
     recorded = node_install_commands("v26.15.1", after_install: "v26.15.1")
     refute(recorded.any? { |c| c.include?("nodesource") })
-    assert_includes recorded, "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade nodejs"
+    assert_includes recorded, "NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade nodejs"
     refute(recorded.any? { |c| c.include?("systemctl restart") })
   end
 

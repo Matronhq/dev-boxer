@@ -196,9 +196,20 @@ class DevToolsModuleTest < Minitest::Test
     assert(recorded.any? { |c| c.include?("apt-get install") && c.include?("nodejs") })
   end
 
-  def test_leaves_a_node_26_box_alone
-    recorded = node_install_commands("v26.15.0")
-    refute(recorded.any? { |c| c.include?("nodesource") || c.include?("apt-get install") })
+  def test_a_node_26_box_takes_a_newer_26_release
+    recorded = node_install_commands("v26.15.0", after_install: "v26.15.1")
+    refute(recorded.any? { |c| c.include?("nodesource") })
+    assert_includes recorded, "apt-get update -qq"
+    assert_includes recorded, "NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade nodejs"
+    assert_includes recorded, "systemctl restart matron-viewer"
+    refute_includes recorded, "systemctl restart matron-bridge"
+  end
+
+  def test_a_node_26_box_on_the_newest_release_is_left_running
+    recorded = node_install_commands("v26.15.1", after_install: "v26.15.1")
+    refute(recorded.any? { |c| c.include?("nodesource") })
+    assert_includes recorded, "NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade nodejs"
+    refute(recorded.any? { |c| c.include?("systemctl restart") })
   end
 
   def test_a_version_containing_26_elsewhere_is_not_node_26

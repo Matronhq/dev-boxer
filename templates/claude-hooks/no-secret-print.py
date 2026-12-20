@@ -148,8 +148,9 @@ def words(stage: str):
 def redirected(stage: str) -> bool:
     """stdout of this stage goes to a file (an unquoted > or >> to something other than a terminal)."""
     m = re.search(r"(?<![0-9&<>])>>?\s*([^\s&|;<>]+)", unquoted(stage))
-    # A quoted target (blanked to '') is a file path; only an unquoted terminal device is not a file.
-    return bool(m) and m.group(1) not in ("/dev/stdout", "/dev/stderr", "/dev/tty")
+    # A quoted target (blanked to '') is a file path; an unquoted terminal device is not a file, and neither is a
+    # process substitution, `> >(cmd)`, whose command prints what it is given.
+    return bool(m) and m.group(1) not in ("/dev/stdout", "/dev/stderr", "/dev/tty") and not m.group(1).startswith("(")
 
 
 def output_is_safe(pipe, idx: int, sink=None) -> bool:
@@ -161,6 +162,9 @@ def output_is_safe(pipe, idx: int, sink=None) -> bool:
         if w and w[0].rsplit("/", 1)[-1] == "tee":
             if any(re.match(r"^/dev/(?!null$)|^/proc/self/fd/", a) for a in w[1:] if not a.startswith("-")):
                 return False
+        # A process substitution hands the output to another command, which may print it.
+        if ">(" in unquoted(st):
+            return False
         if redirected(st):
             return True
     last = pipe[-1].strip()
@@ -222,6 +226,9 @@ def exact_key_grep(w) -> bool:
 
 
 def check(cmd: str) -> None:
+    # The shell joins a line ended by a backslash to the next one before it reads the words, so `.Config.E\<newline>nv`
+    # is `.Config.Env`. Join them here too, so a name cannot be hidden by splitting it across lines.
+    cmd = cmd.replace("\\\n", "")
     for seg in segments(cmd):
         pipe = stages(seg)
         for idx, st in enumerate(pipe):

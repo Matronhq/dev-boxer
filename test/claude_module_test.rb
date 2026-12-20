@@ -134,6 +134,12 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     # A command substitution supplies a format the hook cannot see, in either spelling.
     assert_equal "deny", secret_decision(%(export F='{{json .}}'; docker inspect -f"`printenv F`" web))
     assert_equal "deny", secret_decision(%(export F='{{json .}}'; docker inspect --format "$(printenv F)" web))
+    # A name split across lines by a backslash is joined by the shell before docker sees it.
+    assert_equal "deny", secret_decision(%(docker inspect -f"{{.Config.E\\\nnv}}" web))
+    assert_equal "deny", secret_decision(%(docker inspect -f{{.Config.E\\\nnv}} web))
+    # A process substitution is not a file: its command prints what it is given.
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{json .Config}}' web > >(cat)))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{json .Config}}' web | tee >(cat) | wc -c))
     # A second cut before the names-only cut can pick the values out.
     assert_equal "deny", secret_decision(%(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' web | cut -d= -f2- | cut -d= -f1))
     assert_includes secret_reason("cat .env"), "cut -d= -f1"

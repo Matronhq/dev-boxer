@@ -385,13 +385,15 @@ def ansi_c_escape(cmd: str, i: int):
         m = re.match(pattern, rest)
         if m:
             try:
-                return chr(int(m.group(1), base)), 1 + m.end()
+                # An octal escape keeps only its low eight bits, so \400 is a NUL too.
+                return chr(int(m.group(1), base) & (0xff if base == 8 else 0x10ffff)), 1 + m.end()
             except (ValueError, OverflowError):
                 break
     if rest[:1] == "c":
         # A control character, made from what follows. Where the string ends is decided before that, pair by
         # pair, so only these two characters are taken here and what follows is read in its own right.
-        return "", 2
+        # The few that make a NUL are taken whole, since a NUL ends the string's value.
+        return (chr(0), 3) if rest[1:2] and rest[1] in "@ `" else ("", 2)
     if rest[:1] in ANSI_C:
         return ANSI_C[rest[0]], 2
     return cmd[i:i + 2], 2  # not an escape: the shell keeps both characters
@@ -613,6 +615,16 @@ def check(cmd: str) -> None:
         check_commands(text, False, False)
 
 
+def exec_redirects(stage: str) -> bool:
+    """The stage names exec and holds an unquoted redirect, so it may re-point stdout for what follows."""
+    try:
+        parts = [b for a in shlex.split(re.sub(r"\\+\s*$", "", stage)) for b in re.split(r"[<>&]", a)]
+        named = "exec" in [b.rsplit("/", 1)[-1] for b in parts]
+    except ValueError:
+        named = "exec" in stage
+    return named and bool(re.search(r"[<>]", masked(stage)))
+
+
 def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 0) -> None:
     """Check each command. outer_safe / outer_hashed: these commands sit in a subshell or group whose own output
     goes to a file or safe sink / to a file or a sink that prints only a hash or a count."""
@@ -631,7 +643,9 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
         pipe = stages(seg)
         # `exec` with a redirect and no command re-points stdout for everything after it here, so where the
         # group's own output goes no longer says where these commands print.
-        if re.match(r"\s*exec(?:\s|$)", pipe[0]) and words(pipe[0]) == [] and re.search(r"[<>]", unquoted(pipe[0])):
+        # However exec is reached (`command exec`, a leading redirect, quotes), a stage that names it and holds a
+        # redirect is taken to do this; refusing a little more is the safe side.
+        if any(exec_redirects(st) for st in pipe):
             inherit_safe = inherit_hashed = False
         for idx, st in enumerate(pipe):
             fate, hash_fate = output_fate(pipe, idx), output_fate(pipe, idx, HASH_SINK_STAGE)

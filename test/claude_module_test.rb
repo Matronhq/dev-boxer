@@ -305,6 +305,11 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     # exec with a redirect re-points stdout for the rest of the group, whatever the group's own redirect says.
     assert_equal "deny", secret_decision("{ exec >&2; env; } > out.txt")
     assert_equal "deny", secret_decision("( exec 1>/dev/tty; cat .env ) | sha256sum")
+    ["{ exec>&2; env; } > out.txt", "{ >&2 exec; env; } > out.txt", "{ command exec >&2; env; } > out.txt",
+     "{ builtin exec >&2; env; } > out.txt", "{ 'exec' >&2; env; } > out.txt", "{ x=1 exec >&2; env; } > out.txt",
+     "{ if true; then exec >&2; fi; env; } > out.txt"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
     assert_nil secret_decision("{ env; exec >&2; } > out.txt")
     assert_nil secret_decision("{ exec ls; env; } > out.txt")
     # The value of a format option is a format even when it is `--`.
@@ -314,6 +319,9 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     # A NUL ends the value of a $'...' string.
     assert_equal "deny", secret_decision("$'env\\0x' -0")
     assert_equal "deny", secret_decision("$'cat\\x00rest' .env")
+    ["$'env\\c@x' -0", "$'env\\c x' -0", "$'env\\400x' -0", "$'env\\u0000x' -0"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
     # <> on descriptor 1 is a redirect of stdout; >&01 is stdout onto itself.
     assert_equal "deny", secret_decision("cat .env > out.txt 1<> /dev/tty")
     assert_nil secret_decision("cat .env > out.txt <> /dev/tty")

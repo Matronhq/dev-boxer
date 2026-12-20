@@ -318,9 +318,12 @@ def exact_key_grep(w) -> bool:
     return not any(SECRETISH.search(k) for k in m.group(1).split("|"))
 
 
-def join_continuations(cmd: str) -> str:
+def join_continuations(cmd: str, keep_comments: bool = False) -> str:
     """The command with its line continuations joined, as the shell joins them before it reads the words, and
-    with its comments taken out, so nothing written in a comment is read as part of a command. An ANSI-C
+    with its comments taken out, so nothing written in a comment is read as part of a command. Telling a comment
+    from a # inside a word takes more of the shell's grammar than is read here, so the caller checks the command
+    both ways (keep_comments), and a wrong guess cannot hide a command; the price is that a comment which itself
+    holds a secret-printing command is refused. An ANSI-C
     string `$'...'`, where a backslash escapes a quote, is rewritten as an ordinary single-quoted string, so every
     later step reads its quotes the same way.
 
@@ -331,7 +334,7 @@ def join_continuations(cmd: str) -> str:
     out, i, n = [], 0, len(cmd)
     single = double = comment = ansi = False  # ansi: inside $'...', where a backslash escapes a quote
     word_ended = True  # the last character read ends a word, so a # here starts a comment
-    dollar = -2  # where the last unescaped $ stood
+    dollar = False  # the last character kept was an unescaped $
     braces = 0  # how many ${ ... } expansions are open; a # inside one is never a comment
     parens = []  # for each open bracket, whether it is a substitution: $( <( >(
     while i < n:
@@ -347,7 +350,7 @@ def join_continuations(cmd: str) -> str:
                 out.append("'\\''" if cmd[i + 1:i + 2] == "'" else cmd[i:i + 2])
             elif cmd[i + 1:i + 2] != "\n":
                 out.append(cmd[i:i + 2])
-                word_ended = False  # an escaped character is part of a word, whatever it is
+                word_ended = dollar = False  # an escaped character is part of a word, whatever it is
             i += 2
             continue
         elif single:
@@ -355,25 +358,24 @@ def join_continuations(cmd: str) -> str:
         elif double:
             double = c != '"'
         elif c == "'":
-            single, ansi = True, dollar == i - 1
+            single, ansi = True, dollar
             if ansi:
                 out.pop()  # the $ of $'...': from here on the string reads as an ordinary quoted one
         elif c == '"':
             double = True
         elif c == "#" and word_ended and not braces:
             comment = True
-        elif c == "{" and dollar == i - 1:
+        elif c == "{" and dollar:
             braces += 1
         elif c == "}" and braces:
             braces -= 1
         elif c == "(":
-            parens.append(dollar == i - 1 or cmd[i - 1:i] in ("<", ">"))
+            parens.append(dollar or out[-1:] in (["<"], [">"]))
         elif c == ")" and parens:
             closed_substitution = parens.pop()  # what follows it is still the same word
         word_ended = not (single or double or closed_substitution) and c in " \t\n;|&()<>"
-        if c == "$":
-            dollar = i
-        if not comment:
+        dollar = c == "$" and not single
+        if keep_comments or not comment:
             out.append(c)
         i += 1
     return "".join(out)
@@ -505,7 +507,9 @@ def ungroup(cmd: str):
 
 
 def check(cmd: str) -> None:
-    check_commands(join_continuations(cmd), False, False)
+    # Read once without its comments and once with them: a # misread either way then hides nothing.
+    for text in dict.fromkeys((join_continuations(cmd), join_continuations(cmd, keep_comments=True))):
+        check_commands(text, False, False)
 
 
 def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool) -> None:

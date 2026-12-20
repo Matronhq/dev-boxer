@@ -223,8 +223,16 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "echo ${x:-a #b}; (env)", "echo hi # (\n(env)"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
-    assert_nil secret_decision("(ls)# note; env")
-    assert_nil secret_decision("cat .env > out.txt # > /dev/tty")
+    # The command is read with and without its comments, so a # misjudged either way hides nothing.
+    ["echo $(case a in a) date;; esac)#x; env", "echo $\\\n(date)#x; env", "echo $\\\n{x:-a #b}; env",
+     "echo ${x:-)} $(date)#x; env", "ls # it's a note\nenv"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # The price: a comment that itself holds a secret-printing command is refused. An ordinary note is not.
+    assert_equal "deny", secret_decision("ls # note; env")
+    assert_equal "deny", secret_decision("cat .env > out.txt # > /dev/tty")
+    assert_nil secret_decision("ls # list the files")
+    assert_nil secret_decision("cat .env > out.txt # a note")
     assert_nil secret_decision("cat .env > out.txt $(echo a > /dev/tty)")
     # Commands that print a whole object need a hash or a count: `cut -d= -f1` passes lines without an "=".
     assert_equal "deny", secret_decision("docker inspect web | cut -d= -f1")

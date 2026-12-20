@@ -664,14 +664,20 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             fate, hash_fate = output_fate(pipe, idx), output_fate(pipe, idx, HASH_SINK_STAGE)
             safe = fate == "safe" or (fate == "through" and inherit_safe)
             hashed = hash_fate == "safe" or (hash_fate == "through" and inherit_hashed)
-            for g in GROUP.findall(st):
+            marks, moved = list(GROUP.finditer(st)), False
+            for k, m in enumerate(marks):
+                g = m.group(1)
                 if int(g) < len(inner):
                     body, bracket = inner[int(g)]
-                    if check_commands(body, safe, hashed, depth + 1) and bracket == "{":
+                    # After an earlier group in this stage re-pointed stdout, only a file redirect written
+                    # straight after this group still says where it prints.
+                    after = st[m.end():marks[k + 1].start() if k + 1 < len(marks) else len(st)]
+                    own = bool(re.match(r"\s*1?>", after)) and stdout_redirect(after) == "file"
+                    if check_commands(body, own if moved else safe, own if moved else hashed, depth + 1) and bracket == "{":
                         # What follows the group, in this stage or after it, no longer prints where this
                         # group's own output goes.
                         inherit_safe = inherit_hashed = safe = hashed = False
-                        rebound = True
+                        rebound = moved = True
             w = words(st)
             if not w:
                 continue

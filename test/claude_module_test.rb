@@ -315,6 +315,10 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     # Two groups in one stage: the first re-points stdout for the second.
     assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; true; } fi; } > out.txt")
     assert_nil secret_decision("{ if ( exec >&2; ) then { env; true; } fi; } > out.txt")
+    # A later group's own file redirect still holds; one on the enclosing `if` does not.
+    assert_nil secret_decision("{ if { exec >&2; } then { env; } > vars.txt; fi; } > out.txt")
+    assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; } fi > vars.txt; } > out.txt")
+    assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; } > /dev/tty; fi; } > out.txt")
     # An escaped < is an argument, so the > after it is the redirect that wins.
     assert_equal "deny", secret_decision("cat .env >x \\<>/dev/tty")
     assert_nil secret_decision("cat .env >x <>/dev/tty")

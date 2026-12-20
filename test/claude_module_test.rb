@@ -315,8 +315,9 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     # Two groups in one stage: the first re-points stdout for the second.
     assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; true; } fi; } > out.txt")
     assert_nil secret_decision("{ if ( exec >&2; ) then { env; true; } fi; } > out.txt")
-    # A later group's own file redirect still holds; one on the enclosing `if` does not.
-    assert_nil secret_decision("{ if { exec >&2; } then { env; } > vars.txt; fi; } > out.txt")
+    # A later group in the same stage is refused whatever redirect follows it: the safe side.
+    assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; } > vars.txt; fi; } > out.txt")
+    assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; } fi > vars.txt; { env; } > /dev/tty; } > out.txt")
     assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; } fi > vars.txt; } > out.txt")
     assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; } > /dev/tty; fi; } > out.txt")
     # An escaped < is an argument, so the > after it is the redirect that wins.
@@ -347,7 +348,7 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision("cat $'x\\U0001F600'/.env")
     assert_equal "deny", secret_decision("$'e\\UFFFFFFFFnv'")
     assert_equal "deny", secret_decision("cat $'.e\\U80000000nv'")
-    ["$'env\\c@x' -0", "$'env\\c x' -0", "$'env\\400x' -0", "$'env\\u0000x' -0"].each do |command|
+    ["$'env\\c@x' -0", "$'env\\c x' -0", "$'env\\400x' -0", "$'env\\u0000x' -0", "$'env\\c\u0800junk' -0"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
     # <> on descriptor 1 is a redirect of stdout; >&01 is stdout onto itself.

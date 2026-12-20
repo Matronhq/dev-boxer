@@ -397,8 +397,10 @@ def ansi_c_escape(cmd: str, i: int):
     if rest[:1] == "c":
         # A control character, made from what follows. Where the string ends is decided before that, pair by
         # pair, so only these two characters are taken here and what follows is read in its own right.
-        # The few that make a NUL are taken whole, since a NUL ends the string's value.
-        return (chr(0), 3) if rest[1:2] and rest[1] in "@ `" else ("", 2)
+        # Those that make a NUL are taken whole, since a NUL ends the string's value: the shell builds the
+        # control character from the first byte, and it is a NUL when that byte's low five bits are all zero.
+        first = rest[1:2].encode("utf-8", "surrogatepass")[:1]
+        return (chr(0), 3) if first and first[0] & 0x1f == 0 else ("", 2)
     if rest[:1] in ANSI_C:
         return ANSI_C[rest[0]], 2
     return cmd[i:i + 2], 2  # not an escape: the shell keeps both characters
@@ -664,20 +666,16 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             fate, hash_fate = output_fate(pipe, idx), output_fate(pipe, idx, HASH_SINK_STAGE)
             safe = fate == "safe" or (fate == "through" and inherit_safe)
             hashed = hash_fate == "safe" or (hash_fate == "through" and inherit_hashed)
-            marks, moved = list(GROUP.finditer(st)), False
-            for k, m in enumerate(marks):
-                g = m.group(1)
+            for g in GROUP.findall(st):
                 if int(g) < len(inner):
                     body, bracket = inner[int(g)]
-                    # After an earlier group in this stage re-pointed stdout, only a file redirect written
-                    # straight after this group still says where it prints.
-                    after = st[m.end():marks[k + 1].start() if k + 1 < len(marks) else len(st)]
-                    own = bool(re.match(r"\s*1?>", after)) and stdout_redirect(after) == "file"
-                    if check_commands(body, own if moved else safe, own if moved else hashed, depth + 1) and bracket == "{":
+                    if check_commands(body, safe, hashed, depth + 1) and bracket == "{":
                         # What follows the group, in this stage or after it, no longer prints where this
-                        # group's own output goes.
+                        # group's own output goes. A later group in the same stage is refused even when it has a
+                        # redirect or a pipe of its own: which of the stage's redirects belongs to which group
+                        # is not worth telling apart, and a refusal is the safe side.
                         inherit_safe = inherit_hashed = safe = hashed = False
-                        rebound = moved = True
+                        rebound = True
             w = words(st)
             if not w:
                 continue

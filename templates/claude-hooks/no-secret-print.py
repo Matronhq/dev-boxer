@@ -208,7 +208,9 @@ def words(stage: str):
                 # The command written straight after the pattern; quoted, its end is the best that can be told.
                 text = w[0][-len(tail):] if "Q" not in tail else w[0].rsplit(")", 1)[1] or w[0]
                 w, spelt = [text] + w[1:], ["Q"] + spelt[1:]
-                break
+        elif GROUP.fullmatch(w[0]) and w[1:2] and w[1] in KEYWORDS:
+            # A group as the condition, `if (true) then env`: the command is what follows the keyword.
+            w, spelt = w[1:], spelt[1:]
         elif w[0] == "case" and "in" in w[1:]:
             at = w.index("in") + 1
             w, spelt = w[at:], spelt[at:]
@@ -666,11 +668,13 @@ def exec_redirects(stage: str) -> bool:
     redirect attached. The price is a refusal when exec is only an argument (`echo exec > file`) or cannot reach
     the commands that follow (in a pipeline stage, in a function that is defined but not called)."""
     try:
-        parts = [b for a in shlex.split(re.sub(r"\\+\s*$", "", stage)) for b in re.split(r"[<>&;()]", a)]
-        named = "exec" in [b.rsplit("/", 1)[-1] for b in parts]
+        parts = [b for a in shlex.split(re.sub(r"\\+\s*$", "", stage)) for b in re.split(r"[<>&;()\s]", a)]
+        names = [b.rsplit("/", 1)[-1] for b in parts]
+        named, quoted = "exec" in names, "eval" in names
     except ValueError:
-        named = "exec" in stage
-    return named and bool(re.search(r"[<>]", masked(stage)))
+        named, quoted = "exec" in stage, "eval" in stage
+    # eval runs its arguments in this shell, so there a quoted redirect is a redirect all the same.
+    return named and bool(re.search(r"[<>]", stage if quoted else masked(stage)))
 
 
 def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 0) -> bool:

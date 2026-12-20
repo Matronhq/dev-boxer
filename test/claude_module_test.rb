@@ -143,6 +143,13 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision(%(docker inspect -f"{{.Config.E\\\nnv}}" web # \\\n> /dev/null))
     # A comment also starts straight after a closing parenthesis, which ends a word as a space does.
     assert_equal "deny", secret_decision(%((docker inspect -f '{{.Config.Env}}' web)# \\\n> /dev/null))
+    # A subshell or a group runs the same command.
+    assert_equal "deny", secret_decision("(env)")
+    assert_equal "deny", secret_decision("( printenv )")
+    assert_equal "deny", secret_decision("{ env; }")
+    assert_equal "deny", secret_decision("(cd /srv && env)")
+    assert_nil secret_decision("(env) > /tmp/env.txt")
+    assert_nil secret_decision("(echo hello)")
     # Any number of backslashes at the end of a stage still leaves it readable.
     assert_equal "deny", secret_decision(%(docker inspect web # \\\\\n))
     assert_equal "deny", secret_decision(%(cat .env # \\\\))

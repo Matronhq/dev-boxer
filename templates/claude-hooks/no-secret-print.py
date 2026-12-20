@@ -120,6 +120,8 @@ def words(stage: str):
     """The command words after any wrappers (sudo, env, nice ...) and VAR=value assignments."""
     # Backslashes left at the end of a stage (the end of a comment, say) escape nothing, and would stop it being read.
     stage = re.sub(r"\\+\s*$", "", stage)
+    # A command in a subshell or a group, `(env)` or `{ env; }`, is still that command.
+    stage = re.sub(r"^\s*(?:\(\s*|\{\s+)+|(?:\s*\)|\s+\})+\s*$", "", stage)
     try:
         w = shlex.split(stage, comments=False)
     except ValueError:

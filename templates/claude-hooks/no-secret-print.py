@@ -389,7 +389,9 @@ def ansi_c_escape(cmd: str, i: int):
                 value = int(m.group(1), base)
                 return chr(value & 0xff if base == 8 else value), 1 + m.end()
             except (ValueError, OverflowError):
-                break
+                # Past the last code point the shell drops the escape or writes bytes that are not text; taking
+                # it out leaves the letters around it joined, which hides nothing.
+                return "", 1 + m.end()
     if rest[:1] == "c":
         # A control character, made from what follows. Where the string ends is decided before that, pair by
         # pair, so only these two characters are taken here and what follows is read in its own right.

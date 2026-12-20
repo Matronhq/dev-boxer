@@ -8,6 +8,7 @@ require_relative "../lib/dev_boxer/modules/07_claude"
 class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
   HOOK = File.join(TEMPLATES_DIR, "claude-hooks", "partial-clone-guard.py")
   SECRET_HOOK = File.join(TEMPLATES_DIR, "claude-hooks", "no-secret-print.py")
+  VOLUME_HOOK = File.join(TEMPLATES_DIR, "claude-hooks", "no-docker-volume-delete.py")
   # Run fixtures and the hook against the temp repos only, even when the
   # suite itself runs inside a git hook.
   CLEAN_GIT_ENV = %w[GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_COMMON_DIR GIT_CONFIG]
@@ -36,9 +37,11 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
         "other-hook",
         "python3 #{home}/.claude/hooks/partial-clone-guard.py",
         "python3 #{home}/.claude/hooks/no-secret-print.py",
+        "python3 #{home}/.claude/hooks/no-docker-volume-delete.py",
       ], commands
       assert File.executable?("#{home}/.claude/hooks/partial-clone-guard.py")
       assert File.executable?("#{home}/.claude/hooks/no-secret-print.py")
+      assert File.executable?("#{home}/.claude/hooks/no-docker-volume-delete.py")
       assert_includes @log_io.string, "already configured"
     end
   end
@@ -286,7 +289,131 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     end
   end
 
+  def test_volume_guard_denies_deleting_docker_volumes
+    skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
+    assert_equal "deny", volume_decision("docker volume prune -f")
+    assert_equal "deny", volume_decision("docker volume rm app_db")
+    assert_equal "deny", volume_decision("docker volume remove app_db")
+    assert_equal "deny", volume_decision("docker system prune -a --volumes")
+    assert_equal "deny", volume_decision("docker compose -f ci.yml down -v")
+    assert_equal "deny", volume_decision("docker compose down --volumes --remove-orphans")
+    assert_equal "deny", volume_decision("docker-compose down -tv 5")
+    assert_equal "deny", volume_decision("docker rm -fv web")
+    assert_equal "deny", volume_decision("cd app && docker volume prune")
+
+    assert_nil volume_decision("docker compose down")
+    assert_nil volume_decision("docker compose down --remove-orphans")
+    assert_nil volume_decision("docker image prune -a")
+    assert_nil volume_decision("docker builder prune -f")
+    assert_nil volume_decision("docker system prune -a")
+    assert_nil volume_decision("docker volume ls")
+    assert_nil volume_decision("docker rm -f web")
+    assert_nil volume_decision("docker compose down && docker ps -v")
+    assert_equal "deny", volume_decision("git commit -F - <<'EOF'\nBlock docker volume prune\nEOF\ngit push")
+    assert_equal "deny", volume_decision(%(git commit -m "$(cat <<'EOF'\nBlock docker volume prune\nEOF\n)"))
+    assert_nil volume_decision("docker compose down 2>&1 | tail -5")
+    # Fails closed: text that names a delete is refused unless it comes from a heredoc or file.
+    assert_equal "deny", volume_decision("git commit -m 'Block docker volume prune'")
+    assert_equal "deny", volume_decision("git status; bash <<'EOF'\ndocker volume prune -f\nEOF")
+    assert_equal "deny", volume_decision("cat <<'EOF' | bash\ndocker volume prune -f\nEOF")
+    assert_equal "deny", volume_decision("if true; then docker volume prune -f; fi")
+    assert_equal "deny", volume_decision("echo $(docker volume prune -f)")
+    assert_equal "deny", volume_decision(%(echo "$(docker volume prune -f)"))
+    assert_equal "deny", volume_decision("echo `docker volume rm x`")
+    assert_equal "deny", volume_decision("sudo -u root docker volume prune")
+    assert_equal "deny", volume_decision("timeout -s KILL 5 docker volume prune -f")
+    assert_equal "deny", volume_decision(%(bash -lc "docker volume prune -f"))
+    assert_equal "deny", volume_decision(">/dev/null docker volume prune -f")
+    assert_equal "deny", volume_decision("docker system prune -af --volumes=true")
+    assert_nil volume_decision("docker system prune -af --volumes=false")
+    assert_equal "deny", volume_decision(%(docker --context "my ctx" volume prune -f))
+    assert_equal "deny", volume_decision(%(docker --context my\\ ctx volume prune -f))
+    assert_equal "deny", volume_decision(%(docker --context "$(echo a; echo b)" volume prune -f))
+    assert_equal "deny", volume_decision(%(docker compose -p "${APP:-x}" down -v))
+    assert_equal "deny", volume_decision("docker -c x>/dev/null volume prune -f")
+    assert_equal "deny", volume_decision("docker compose -f a.yml 2>err down --volumes")
+    assert_equal "deny", volume_decision(%(git status "<<'EOF'"\ndocker volume prune -f\nEOF))
+    assert_equal "deny", volume_decision("git status '<<\"EOF\"'\ndocker volume prune -f\nEOF")
+    assert_equal "deny", volume_decision("docker compose >/tmp/log down -v")
+    assert_equal "deny", volume_decision("docker-compose >/tmp/log down -v")
+    assert_equal "deny", volume_decision("docker >/tmp/log volume prune -f")
+    assert_equal "deny", volume_decision(%(gh pr create --body "$(cat <<'EOF'\nNever run docker volume prune\nEOF\n)"))
+    assert_equal "deny", volume_decision("docker vol\\\nume prune -f")
+    assert_equal "deny", volume_decision("docker compose -f ';' down -v")
+    assert_equal "deny", volume_decision(%(docker compose -f "a|b" down -v))
+    assert_equal "deny", volume_decision(%(docker compose -f "a\\;b" down -v))
+    assert_equal "deny", volume_decision("docker compose -f a\\;b down -v")
+    assert_equal "deny", volume_decision(%(bash -c 'docker vol\\ume prune -f'))
+    assert_equal "deny", volume_decision(%(bash -lc 'dock\\er compose down --vol\\umes'))
+    assert_equal "deny", volume_decision(%(bash -c 'docker "volume" prune -f'))
+    assert_equal "deny", volume_decision(%(bash -c 'cd /app; docker volume rm x'))
+    assert_equal "deny", volume_decision(%(git status "a\\" <<'EOF'"\ndocker volume prune -f\nEOF))
+    assert_equal "deny", volume_decision(%(git commit -m "it's done" -F - <<'EOF'\nNever run docker volume prune\nEOF))
+    assert_equal "deny", volume_decision(%(git commit -m "Title" -m "$(cat <<'EOF'\nNever run docker volume prune\nEOF\n)"))
+    assert_equal "deny", volume_decision(%(printf '%s\\n' "\ngit status <<'EOF'\n"\ndocker volume prune -f\nEOF))
+    assert_equal "deny", volume_decision(%(echo 'a\\' ; docker volume prune -f ; echo 'b'))
+    assert_equal "deny", volume_decision(%(bash -c 'x\\';docker volume rm v))
+    assert_equal "deny", volume_decision(%(cd /app\ngit commit -F - <<'EOF'\nNever run docker volume prune\nEOF))
+    assert_equal "deny", volume_decision(%(TODAY="$(date +%F)"\ngit commit -F - <<'EOF'\nNever run docker volume prune\nEOF))
+    assert_equal "deny", volume_decision(%(x="$(echo "a b")" && git commit -F - <<'EOF'\nNever run docker volume prune\nEOF))
+    assert_equal "deny", volume_decision(%(x="$(date)\ngit status <<'EOF'\n"\ndocker volume prune -f\nEOF))
+    # No heredoc exemption: messages naming a delete go in a file.
+    assert_equal "deny", volume_decision(%Q{git commit -m "$(cat <<'EOF'\n$(echo ")")\nEOF\n)" ; x="\ngit status <<'EOF'\n"\ndocker volume prune -f\nEOF})
+    assert_nil volume_decision(%(git commit -F - <<'EOF'\nFix a typo in the docker docs\nEOF))
+    assert_nil volume_decision("git commit -F /tmp/message.txt")
+    assert_equal "deny", volume_decision(%q{docker $'volume' prune -f})
+    assert_equal "deny", volume_decision(%q{docker $'vol\x75me' $'\160rune' -f})
+    assert_equal "deny", volume_decision(%q{docker $"volume" prune -f})
+    assert_equal "deny", volume_decision(%q{docker compose -f $'a;b' down -v})
+    assert_nil volume_decision(%q{printf $'%s\n' done})
+    assert_equal "deny", volume_decision(%q{docker $'vol\u75me' $'pr\U75ne' -f})
+    assert_equal "deny", volume_decision(%q{docker $'volume\0junk' $'prune\x00x' -f})
+    assert_equal "deny", volume_decision(%q{docker $'volume\c@junk' prune -f})
+    assert_equal "deny", volume_decision(%q{echo "$'" ; docker vol\ume prune -f ; echo "'"})
+    assert_equal "deny", volume_decision(%q{echo "$'" ; docker compose -f a\;b down -v ; echo "'"})
+    assert_nil volume_decision(%q{docker $'vol\0165me' prune -f})
+    assert_equal "deny", volume_decision(%q{docker $'vol\x{75}me' prune -f})
+    assert_equal "deny", volume_decision(%q{bash -c "docker \$'vol\\x75me' prune -f"})
+    assert_equal "deny", volume_decision(%q{bash -c "bash -c \"docker \\\$'vol\\\\x75me' prune -f\""})
+    assert_equal "deny", volume_decision(%q{bash -c "docker compose down \$'-\\x76'"})
+    assert_nil volume_decision(%q{docker volume ls --format $'\\x76' ; echo prune})
+    assert_equal "deny", volume_decision(%q{docker compose down $'\\x2dv'})
+    # Escapes are also removed everywhere (backticks, unquoted heredocs,
+    # substitutions inside quotes): failing closed, so this harmless form is refused.
+    assert_equal "deny", volume_decision(%q{docker compose down $'\\\\x2dv'})
+    assert_equal "deny", volume_decision(%q{echo "$(bash -c "docker \$'vol\\x75me' prune -f")"})
+    assert_equal "deny", volume_decision("bash <<EOF\ndocker \\$'vol\\\\x75me' prune -f\nEOF")
+    assert_equal "deny", volume_decision("# it's fine\nbash -c \"docker \\$'vol\\\\x75me' prune -f\"")
+    assert_equal "deny", volume_decision(%q{echo `bash -c "docker \\$'vol\\\\x75me' prune -f"`})
+    assert_equal "deny", volume_decision(%q{docker $'vo\UFFFFFFFFlume' prune -f})
+    assert_equal "deny", volume_decision("docker $'volume\\cࠀjunk' prune -f")
+    assert_equal "deny", volume_decision(%q{docker $'volume\x{}junk' prune -f})
+    assert_equal "deny", volume_decision(%q{docker $'vo\x7flume' prune -f})
+    assert_equal "deny", volume_decision(%Q{git commit -F - <<'EOF'\nit's fixed\nEOF\ndocker compose -f ';' down -v})
+    assert_equal "deny", volume_decision(%Q{cat <<'EOF'\nsay "hi\nEOF\ndocker compose -f "a;b" down --volumes})
+    assert_nil volume_decision("docker run --rm -v data:/data alpine ls")
+    assert_nil volume_decision("rm -v notes.txt")
+    assert_equal "deny", volume_decision("bash <<EOF\ndocker volume prune -f\nEOF")
+    assert_equal "deny", volume_decision("bash <<'EOF'\ndocker volume prune -f\nEOF")
+    assert_equal "deny", volume_decision("git commit -F - <<'EOF'\nmsg\nEOF\ndocker volume rm x")
+    assert_equal "deny", volume_decision("cat <<'EOF' > msg && docker volume prune -f\nmsg\nEOF")
+    assert_equal "deny", volume_decision("docker volume \\\n  prune -f")
+    assert_equal "deny", volume_decision("docker --context box-a volume prune -f")
+    assert_equal "deny", volume_decision("docker -H ssh://alice@box-b --debug volume rm app_db")
+    assert_equal "deny", volume_decision(%(docker "volume" 'prune'))
+    assert_equal "deny", volume_decision("docker compose -p app rm -fsv")
+    assert_equal "deny", volume_decision("sudo docker volume prune")
+    assert_equal "deny", volume_decision(%(bash -c "docker volume prune -f"))
+  end
+
   private
+
+  def volume_decision(command)
+    input = JSON.generate("tool_name" => "Bash", "tool_input" => { "command" => command })
+    out, status = Open3.capture2("python3", VOLUME_HOOK, stdin_data: input)
+    assert status.success?
+    out.strip.empty? ? nil : JSON.parse(out)["hookSpecificOutput"]["permissionDecision"]
+  end
 
   def run_secret_hook(command)
     input = JSON.generate("tool_name" => "Bash", "tool_input" => { "command" => command })

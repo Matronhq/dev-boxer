@@ -23,7 +23,7 @@ Set up an Ubuntu 24.04 VPS as a remote Claude Code development environment — M
 - **Desktop GUI (optional)** — XFCE4 + XRDP + VS Code, installed on demand with `~/setup-desktop`; reachable only through an SSH tunnel, no open ports
 - **Security hardening** — SSH key-only auth, custom port, UFW, fail2ban, unattended-upgrades
 - **Cloudflare Tunnel** — zero-trust HTTPS access with optional SSO
-- **Dev tools** — Docker, Node.js 22, Git, Python, uv, GitHub CLI, lazydocker, Chrome, Firefox
+- **Dev tools** — Docker, Node.js 26, Git, Python, uv, GitHub CLI, lazydocker, Chrome, Firefox
 
 ## Prerequisites
 
@@ -137,7 +137,7 @@ Setup runs 10 modules by default, in order; the optional desktop module (03) bri
 | 02 | `users`        | Linux user creation, SSH key, sudo, zsh |
 | 03 | `desktop`      | Optional XFCE4 + XRDP + GUI apps (run `~/setup-desktop`) |
 | 04 | `docker`       | Docker Engine + Compose |
-| 05 | `dev-tools`    | Node.js 22, Git, ffmpeg, Python, uv, GitHub CLI |
+| 05 | `dev-tools`    | Node.js 26, Git, ffmpeg, Python, uv, GitHub CLI |
 | 06 | `browsers`     | Chrome, Firefox, Xvfb |
 | 07 | `claude`       | Claude Code CLI + plugins + Chrome DevTools MCP + guard hooks (partial-clone git searches, printing secrets) |
 | 08 | `matron`       | matron-journal (bundled mode) + matron-bridge, agent enrollment, optional local voice-note transcription (whisper.cpp; set `bridge.voice_notes.enabled: false` when your journal transcribes voice notes, and setup removes it; see below) |

@@ -11,7 +11,10 @@ module DevBoxer
     # on a re-run (ss reports the process name, at most 15 characters).
     Port = Struct.new(:number, :service, :config_key, :modules, :owners, keyword_init: true)
 
-    NODE = %w[node nodejs npm npx tsx].freeze
+    # Node 26 names its main thread "node-MainThread", and ss reports that
+    # name (15 characters, the most it shows) for a Node 26 process, so a
+    # bridge already running on Node 26 would otherwise look like a stranger.
+    NODE = %w[node nodejs npm npx tsx node-MainThread].freeze
 
     def self.planned(config)
       ports = [

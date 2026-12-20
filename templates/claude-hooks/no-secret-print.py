@@ -79,10 +79,12 @@ def deny(reason: str) -> None:
     sys.exit(0)
 
 
-def split_unquoted(text: str, seps):
+def split_unquoted(text: str, seps, inside_brackets: bool = False):
     """Split text on any of seps (longest first) outside single or double quotes; an escaped character is
     never a quote or a separator. A lone & is the background operator only where a command can end: not as
-    part of >&, <&, &> or |&, and not inside the brackets of a substitution, an expansion or arithmetic."""
+    part of >&, <&, &> or |&, and not inside the brackets of a substitution, an expansion or arithmetic. The
+    bracket count is only a guess at the shell's own, so the caller also reads the text with inside_brackets
+    set, where an & inside brackets does end a command."""
     out, buf, q, i = [], "", None, 0
     seps = sorted(seps, key=len, reverse=True)
     prev = ""  # the last character read, if it was unquoted and unescaped
@@ -106,7 +108,8 @@ def split_unquoted(text: str, seps):
             sep = next((x for x in seps if text.startswith(x, i)), None)
             if sep == "|" and before == ">":
                 sep = None  # >| is a redirect, not a pipe
-            if sep == "&" and (depth or before in ("<", ">", "|") or text[i + 1:i + 2] == ">"):
+            if sep == "&" and ((depth and not inside_brackets) or before in ("<", ">", "|")
+                               or text[i + 1:i + 2] == ">"):
                 sep = None
             if sep:
                 out.append(buf)
@@ -123,9 +126,9 @@ def split_unquoted(text: str, seps):
     return [p.strip() for p in out]
 
 
-def segments(cmd: str):
+def segments(cmd: str, inside_brackets: bool = False):
     """Commands joined by ; && || & or newlines; each keeps its pipeline."""
-    return [s for s in split_unquoted(cmd, [";", "\n", "&&", "||", "&"]) if s]
+    return [s for s in split_unquoted(cmd, [";", "\n", "&&", "||", "&"], inside_brackets) if s]
 
 
 def stages(pipeline: str):
@@ -588,6 +591,7 @@ def ungroup(cmd: str):
 
 
 MAX_DEPTH = 40  # groups inside groups; far below the interpreter's own recursion limit
+BUDGET = [5000]  # groups checked for one command, over all readings: a bound on the work, not on honest commands
 
 
 def check(cmd: str) -> None:
@@ -600,10 +604,15 @@ def check(cmd: str) -> None:
 def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 0) -> None:
     """Check each command. outer_safe / outer_hashed: these commands sit in a subshell or group whose own output
     goes to a file or safe sink / to a file or a sink that prints only a hash or a count."""
-    if depth > MAX_DEPTH:
+    BUDGET[0] -= 1
+    if depth > MAX_DEPTH or BUDGET[0] < 0:
         deny("This command nests subshells or groups too deeply to be checked for printed secrets. Flatten it.")
     cmd, inner = ungroup(cmd)
-    for seg in segments(cmd):
+    # Whether an & inside brackets ends a command is read both ways; see split_unquoted.
+    readings = [segments(cmd)]
+    if segments(cmd, True) != readings[0]:
+        readings.append(segments(cmd, True))
+    for seg in (seg for reading in readings for seg in reading):
         pipe = stages(seg)
         for idx, st in enumerate(pipe):
             fate, hash_fate = output_fate(pipe, idx), output_fate(pipe, idx, HASH_SINK_STAGE)

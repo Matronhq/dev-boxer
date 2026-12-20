@@ -296,6 +296,9 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     # An & inside arithmetic, an expansion or a substitution does not end the command.
     assert_equal "deny", secret_decision("cat $((1 & 1)) .env")
     assert_equal "deny", secret_decision("cat ${x:-a & b} .env")
+    # Brackets the hook miscounts do not hide a command sent to the background.
+    assert_equal "deny", secret_decision("echo ${x:-(} & env")
+    assert_equal "deny", secret_decision("echo ${x:-(} & cat .env")
     assert_equal "deny", secret_decision("cat .env > out.txt 000001> /dev/tty")
     assert_equal "deny", secret_decision("cat .env > out.txt \u00b2> /dev/tty; env")
     assert_equal "deny", secret_decision("printenv '>'\fx API_KEY")

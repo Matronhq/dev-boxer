@@ -17,7 +17,7 @@ Allowed forms:
     and no key looks secret (TOKEN, SECRET, PASSWORD, KEY, DSN, AUTH, CREDENTIAL, PRIVATE);
   * counts and names only: grep -c/-l/-q, `| cut -d= -f1`, `| wc`, `| sha256sum`/`md5sum`;
   * sourcing (`. file`, `source file`, `--env-file file`), copying, chmod, and editing in place (sed -i);
-  * any reader whose stdout is redirected to a file.
+  * any reader whose stdout is redirected to a file (not to a terminal device, stderr or a file descriptor).
 A command inside a subshell `( ... )` or a group `{ ...; }` is read like any other, and where the group's own
 output goes (a file, a safe sink) counts for the commands inside it. Command substitutions `$( ... )` are not read.
 Fails open (allows) if it cannot parse the command, so it never blocks unrelated work.
@@ -158,12 +158,53 @@ def words(stage: str):
     return w
 
 
-def redirected(stage: str) -> bool:
-    """stdout of this stage goes to a file (an unquoted > or >> to something other than a terminal)."""
-    m = re.search(r"(?<![0-9&<>])>>?\s*([^\s&|;<>]+)", unquoted(stage))
-    # A quoted target (blanked to '') is a file path; an unquoted terminal device is not a file, and neither is a
-    # process substitution, `> >(cmd)`, whose command prints what it is given.
-    return bool(m) and m.group(1) not in ("/dev/stdout", "/dev/stderr", "/dev/tty") and not m.group(1).startswith("(")
+TERMINAL = re.compile(r"^/dev/(?:stdout|stderr|tty|console|fd/|pts/)|^/proc/(?:self|\d+)/fd/")
+
+
+def stdout_redirect(stage: str):
+    """Where this stage sends its stdout: "file", "terminal" (a terminal device, stderr, a file descriptor or a
+    process substitution, none of which keeps the output out of the transcript) or None (not redirected).
+
+    The target is read after quote removal, so `> "/dev/stdout"` is a terminal like `> /dev/stdout`. The last
+    redirect wins, as in the shell.
+    """
+    found, i, n, q = None, 0, len(stage), None
+    while i < n:
+        c = stage[i]
+        if q:
+            if c == "\\" and q == '"':
+                i += 1
+            elif c == q:
+                q = None
+        elif c == "\\":
+            i += 1
+        elif c in "'\"":
+            q = c
+        elif c == ">" and stage[i - 1:i] != "<" or (c == ">" and i == 0):
+            j = i
+            while j > 0 and stage[j - 1].isdigit():
+                j -= 1
+            fd = stage[j:i] if j == 0 or stage[j - 1] in " \t" else ""
+            i += 1
+            if stage[i:i + 1] in (">", "|"):
+                i += 1
+            if fd in ("", "1"):
+                rest = stage[i:].lstrip()
+                if rest.startswith("&"):
+                    target = re.match(r"&\s*([^\s&|;<>]*)", rest).group(1)
+                    if target != "1":
+                        found = "file" if target == "-" else "terminal"
+                elif rest.startswith("("):
+                    found = "terminal"
+                else:
+                    try:
+                        target = (shlex.split(rest) or [""])[0]
+                    except ValueError:
+                        target = "/dev/stdout"
+                    found = "terminal" if TERMINAL.match(target) or not target else "file"
+            continue
+        i += 1
+    return found
 
 
 def output_fate(pipe, idx: int, sink=None) -> str:
@@ -180,8 +221,9 @@ def output_fate(pipe, idx: int, sink=None) -> str:
         # group later in the pipeline, whose commands are not followed here.
         if ">(" in unquoted(st) or (n and GROUP.search(st)):
             return "leak"
-        if redirected(st):
-            return "safe"
+        to = stdout_redirect(st)
+        if to:
+            return "safe" if to == "file" else "leak"
     last = pipe[-1].strip()
     return "safe" if len(pipe) - 1 > idx and (sink or SAFE_SINK_STAGE).match(last) else "through"
 
@@ -215,6 +257,8 @@ def inspect_formats(w):
     """The --format / -f templates given to docker inspect, in any of their spellings."""
     out, args = [], w[1:]
     for i, a in enumerate(args):
+        if a == "--":
+            break  # docker reads everything after this as a name, not an option
         if a in ("-f", "--format") and i + 1 < len(args):
             out.append(args[i + 1])
         elif a.startswith("--format="):
@@ -248,24 +292,26 @@ def join_continuations(cmd: str) -> str:
     after a comment that ends in a backslash stays a command of its own.
     """
     out, i, n = [], 0, len(cmd)
-    single = double = comment = False
+    single = double = comment = ansi = False  # ansi: inside $'...', where a backslash escapes a quote
     word_ended = True  # the last character read ends a word, so a # here starts a comment
     while i < n:
         c = cmd[i]
         if comment:
             comment = c != "\n"
-        elif single:
+        elif single and not ansi:
             single = c != "'"
         elif c == "\\":
-            if cmd[i + 1:i + 2] != "\n":
+            if cmd[i + 1:i + 2] != "\n" or ansi:
                 out.append(cmd[i:i + 2])
                 word_ended = False  # an escaped character is part of a word, whatever it is
             i += 2
             continue
+        elif single:
+            single = ansi = c != "'"
         elif double:
             double = c != '"'
         elif c == "'":
-            single = True
+            single, ansi = True, cmd[i - 1:i] == "$" and i > 0
         elif c == '"':
             double = True
         elif c == "#" and word_ended:
@@ -287,7 +333,7 @@ def ungroup(cmd: str):
 
     The shell runs what is inside the brackets as commands of their own, so the brackets must go before a stage is
     read: left in place they hide the program name, cling to a redirect target, or trail after a safe sink. A
-    group that holds one simple command and begins its stage is put back without its brackets, so `(env) > file`
+    group that holds one simple command with no redirect of its own, and begins its stage, is put back bare, so `(env) > file`
     reads as `env > file` and `env | (wc -l)` as `env | wc -l`. Any other group becomes a `__group_N__` word,
     and its commands are returned to be checked on their own, knowing where the group's output goes.
 
@@ -295,9 +341,11 @@ def ungroup(cmd: str):
     escaped brackets are left as written. A bracket with no partner is left as written too.
     """
     spans, stack = [], []  # stack entries: [kind, start, begins_stage]
-    single = double = comment = False
+    single = double = comment = ansi = False
     at_cmd = stage_blank = True  # the next word starts a command / nothing but brackets so far in this stage
     word, word_start, word_at_cmd = "", 0, True
+    target = False  # the next word is the target of a redirect, which changes nothing about what follows it
+    before = ""  # the word before the one being read
     i, n = 0, len(cmd)
 
     def close(kind, start, begins_stage, end):
@@ -305,8 +353,11 @@ def ungroup(cmd: str):
             spans.append((start, end, cmd[start + 1:end - 1], begins_stage))
 
     def end_word(pos):
-        nonlocal word, at_cmd, stage_blank
+        nonlocal word, at_cmd, stage_blank, target, before
         if not word:
+            return
+        if target:
+            target, word = False, ""
             return
         if word == "{" and word_at_cmd:
             stack.append(["{", word_start, stage_blank])
@@ -315,9 +366,10 @@ def ungroup(cmd: str):
             close(*stack.pop(), pos)
             at_cmd = stage_blank = False
         else:
-            at_cmd = word in COMMAND_WORDS
+            # A command follows a keyword, `time -p`, and the name in `function name`.
+            at_cmd = word in COMMAND_WORDS or (word == "-p" and before == "time") or before == "function"
             stage_blank = False
-        word = ""
+        before, word = word, ""
 
     while i < n:
         c = cmd[i]
@@ -326,7 +378,7 @@ def ungroup(cmd: str):
             if comment:
                 i += 1
                 continue
-        if single:
+        if single and not ansi:
             single = c != "'"
         elif c == "\\":
             if not word:
@@ -334,10 +386,13 @@ def ungroup(cmd: str):
             word += "\\x"
             i += 2
             continue
+        elif single:
+            single = ansi = c != "'"
         elif double:
             double = c != '"'
         elif c in "'\"":
             single, double = c == "'", c == '"'
+            ansi = single and cmd[i - 1:i] == "$" and i > 0
             if not word:
                 word_start, word_at_cmd = i, at_cmd
             word += "q"
@@ -354,23 +409,29 @@ def ungroup(cmd: str):
         elif c == "(":
             substitution = cmd[i - 1:i] in ("$", "<", ">", "=") and i > 0
             end_word(i)
-            if at_cmd and not substitution:
+            if substitution:
+                stack.append(["sub", i, False])
+            elif at_cmd:
                 stack.append(["(", i, stage_blank])
             else:
                 stack.append(["other", i, False])
             at_cmd = stage_blank = True
         elif c == ")":
             end_word(i)
+            kind = None
             if stack and stack[-1][0] != "{":
                 kind, start, begins_stage = stack.pop()
                 if kind == "(":
                     close(kind, start, begins_stage, i + 1)
-                # After `name()` comes the body of a function, which is a command.
-                at_cmd, stage_blank = kind == "other" and start == i - 1, False
-            elif not stack:
-                at_cmd, stage_blank = True, False  # the end of a case pattern: a command follows
+            # A command can follow a closing bracket: the body of a function after `name()`, or the commands
+            # of a case branch after its pattern. Not after a substitution, which is part of a word.
+            at_cmd, stage_blank = kind != "sub", False
         elif c in "<>":
+            # Digits just before a redirect are its file descriptor, not a word.
+            if word.isdigit():
+                word = ""
             end_word(i)
+            target = cmd[i + 1:i + 2] != "("
         else:
             if not word:
                 word_start, word_at_cmd = i, at_cmd
@@ -382,7 +443,7 @@ def ungroup(cmd: str):
     for start, end, body, begins_stage in spans:
         out.append(cmd[pos:start])
         simple = re.sub(r"[\s;]+$", "", body)
-        if begins_stage and simple.strip() and not re.search(r"[;\n|&(){}#\\]", simple):
+        if begins_stage and simple.strip() and not re.search(r"[;\n|&(){}#\\<>]", simple):
             out.append(" " + simple + " ")
         else:
             out.append(" __group_%d__ " % len(inner))
@@ -424,12 +485,12 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool) -> None:
                 if not safe:
                     deny("This would print every shell variable, secrets included. List names only.")
             if prog == "docker" and len(w) > 2 and w[1] == "compose" and "config" in w[2:]:
-                if not any(a in w for a in ("--services", "--volumes", "--profiles", "--images", "--quiet", "-q")) and not safe:
+                if not any(a in w for a in ("--services", "--volumes", "--profiles", "--images", "--quiet", "-q")) and not hashed:
                     deny("`docker compose config` prints resolved environment values, secrets included. "
                          "Use `--services`, `--profiles` or `--images`, or redirect it to a file.")
             if prog == "docker" and len(w) > 1 and w[1] in ("inspect", "container") and "inspect" in w[1:3]:
                 formats = inspect_formats(w)
-                if not formats and not safe:
+                if not formats and not hashed:
                     deny("`docker inspect` prints the container's environment, secrets included. "
                          "Use `--format` with the exact fields you need.")
                 if any(inspect_format_leaks(f) for f in formats) and not hashed:

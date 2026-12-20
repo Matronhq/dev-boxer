@@ -201,6 +201,27 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_nil secret_decision(%(sed -e 's/^A=.*/A=b/' "$S/.env" > "$D/.env"))
   end
 
+  def test_secret_hook_reads_redirect_targets_as_the_shell_does
+    # A quoted terminal device is still a terminal, and so is a file descriptor; the last redirect wins.
+    [%(docker inspect -f '{{.Config.Env}}' web > "/dev/stdout"), %(cat .env > "/dev/stdout"), "cat .env >/dev/fd/1",
+     "cat .env > '/dev/tty'", "cat .env > out.txt > /dev/stdout", "cat .env 2>/dev/null",
+     %(cat ">x" .env)].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    [%(cat .env > "out file.txt"), "cat .env > out.txt 2>&1", "cat .env &> out.txt"].each do |command|
+      assert_nil secret_decision(command), command
+    end
+    # Commands that print a whole object need a hash or a count: `cut -d= -f1` passes lines without an "=".
+    assert_equal "deny", secret_decision("docker inspect web | cut -d= -f1")
+    assert_equal "deny", secret_decision("docker compose config | cut -d= -f1")
+    assert_nil secret_decision("docker inspect web | wc -c")
+    # After `--` docker reads names, not options, so this prints the whole of web.
+    assert_equal "deny", secret_decision("docker inspect -- -f'{{.State.Status}}' web")
+    assert_nil secret_decision("docker inspect -f '{{.State.Status}}' -- web")
+    # In $'...' a backslash escapes a quote, so the comment after it is a comment and the next line a command.
+    assert_equal "deny", secret_decision("echo $'a\\'' # '\\\ndocker inspect web")
+  end
+
   def test_secret_hook_reads_commands_inside_subshells_and_groups
     # The brackets hide nothing: the command inside is read like any other.
     ["(env)", "( printenv )", "{ env; }", "(cd dir && env)", "( (env) )", "{ { env; }; }", "(cat .env)",
@@ -223,6 +244,15 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision("env | (cat)")
     assert_equal "deny", secret_decision("env | { cat; tee /dev/tty; } > out.txt")
     assert_equal "deny", secret_decision("(docker inspect -f '{{.Config.Env}}' web) | cut -d= -f1")
+    # Forms that put a group where a command is read: after a redirect, `time -p`, `function name`, a case pattern.
+    ["> /dev/stdout (env)", "2>/dev/null { env; }", "time -p (env)", "function leak { env; }; leak",
+     "case $x in (a) (env);; esac", "case $x in b) ls;; (a) (env);; esac", "f() (env); f"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # A command inside a group that writes to the terminal or to stderr has already printed, whatever the group does.
+    ["(env > /dev/tty) > out.txt", "(env >&2) | wc -l", "{ cat .env 1>&2; } > out.txt"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
     # Brackets that are not grouping are left alone: escaped, quoted, arrays, substitutions, find's {}.
     ["echo \\(env\\)", "echo '(env)'", "docker inspect web\\) > out.txt", "names=(a b); echo ${names[0]}",
      "echo $(date)", "find . -name '*.rb' -exec wc -l {} \\;", "(ls)", "{ ls; }"].each do |command|

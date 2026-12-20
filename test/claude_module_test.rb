@@ -302,6 +302,23 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision("cat .env > out.txt 000001> /dev/tty")
     assert_equal "deny", secret_decision("cat .env > out.txt \u00b2> /dev/tty; env")
     assert_equal "deny", secret_decision("printenv '>'\fx API_KEY")
+    # exec with a redirect re-points stdout for the rest of the group, whatever the group's own redirect says.
+    assert_equal "deny", secret_decision("{ exec >&2; env; } > out.txt")
+    assert_equal "deny", secret_decision("( exec 1>/dev/tty; cat .env ) | sha256sum")
+    assert_nil secret_decision("{ env; exec >&2; } > out.txt")
+    assert_nil secret_decision("{ exec ls; env; } > out.txt")
+    # The value of a format option is a format even when it is `--`.
+    assert_equal "deny", secret_decision("docker inspect --format -- --format '{{.Config.Env}}' web")
+    assert_equal "deny", secret_decision("docker inspect -f -- --format '{{.Config.Env}}' web")
+    assert_nil secret_decision("docker inspect -f '{{.State.Status}}' -- web")
+    # A NUL ends the value of a $'...' string.
+    assert_equal "deny", secret_decision("$'env\\0x' -0")
+    assert_equal "deny", secret_decision("$'cat\\x00rest' .env")
+    # <> on descriptor 1 is a redirect of stdout; >&01 is stdout onto itself.
+    assert_equal "deny", secret_decision("cat .env > out.txt 1<> /dev/tty")
+    assert_nil secret_decision("cat .env > out.txt <> /dev/tty")
+    assert_nil secret_decision("env > /dev/null >&01")
+    assert_equal "deny", secret_decision("env > /dev/null >&02")
     # Odd inputs are refused or read, never waved through.
     assert_equal "deny", secret_decision("echo $'a\\c\\'b'; env")
     assert_equal "deny", secret_decision("echo __group_#{'9' * 4301}__; env")

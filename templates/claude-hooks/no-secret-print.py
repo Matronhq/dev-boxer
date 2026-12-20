@@ -262,19 +262,21 @@ def stdout_redirect(stage: str):
             # What is written inside a substitution, an expansion or an array belongs to it, not to this stage.
             i = skip_balanced(stage, i)
             continue
-        elif c == ">" and stage[i - 1:i] != "<" or (c == ">" and i == 0):
-            j = i
+        elif c == ">":
+            # `<>` opens for reading and writing; without a number it is stdin, with 1 it is stdout.
+            both = i > 0 and stage[i - 1] == "<"
+            j = end = i - 1 if both else i
             while j > 0 and stage[j - 1] in "0123456789":
                 j -= 1
-            fd = stage[j:i] if j == 0 or stage[j - 1] in " \t" else ""
+            fd = stage[j:end] if j == 0 or stage[j - 1] in " \t" else ""
             i += 1
             if stage[i:i + 1] in (">", "|"):
                 i += 1
-            if fd == "" or fd.lstrip("0") == "1":  # 01> is 1>, however many zeros
+            if fd.lstrip("0") == "1" if (fd or both) else True:  # 01> is 1>, however many zeros
                 rest = stage[i:].lstrip()
                 if rest.startswith("&"):
                     target = re.match(r"&\s*([^\s&|;<>]*)", rest).group(1)
-                    if target != "1":
+                    if target.lstrip("0") != "1" or not target:
                         found = "file" if target == "-" else "terminal"
                 elif rest.startswith("("):
                     found = "terminal"
@@ -338,16 +340,19 @@ def inspect_format_leaks(f: str) -> bool:
 
 def inspect_formats(w):
     """The --format / -f templates given to docker inspect, in any of their spellings."""
-    out, args = [], w[1:]
-    for i, a in enumerate(args):
+    out, args, i = [], w[1:], 0
+    while i < len(args):
+        a = args[i]
         if a == "--":
             break  # docker reads everything after this as a name, not an option
         if a in ("-f", "--format") and i + 1 < len(args):
             out.append(args[i + 1])
+            i += 1  # its value, whatever it looks like: `--format --` takes -- as the format
         elif a.startswith("--format="):
             out.append(a[len("--format="):])
         elif a.startswith("-f") and len(a) > 2 and not a.startswith("--"):
             out.append(a[3:] if a[2] == "=" else a[2:])
+        i += 1
     return out
 
 
@@ -419,6 +424,7 @@ def join_continuations(cmd: str, comments: str = "drop") -> str:
     single = double = comment = ansi = False  # ansi: inside $'...', where a backslash escapes a quote
     word_ended = True  # the last character read ends a word, so a # here starts a comment
     dollar = False  # the last character kept was an unescaped $
+    cut = False  # inside $'...', past a NUL
     while i < n:
         c = cmd[i]
         if comment:
@@ -435,7 +441,9 @@ def join_continuations(cmd: str, comments: str = "drop") -> str:
                 # Decoded as the shell decodes it, into an ordinary single-quoted string, where a quote closes the
                 # string, stands escaped, and reopens it.
                 text, used = ansi_c_escape(cmd, i)
-                out.append(text.replace("'", "'" + BACKSLASH + "''"))
+                cut = cut or text == chr(0)  # the shell ends the string's value at a NUL
+                if not cut:
+                    out.append(text.replace("'", "'" + BACKSLASH + "''"))
                 i += used
                 continue
             elif cmd[i + 1:i + 2] != "\n":
@@ -445,6 +453,10 @@ def join_continuations(cmd: str, comments: str = "drop") -> str:
             continue
         elif single:
             single = ansi = c != "'"
+            if cut and single:
+                i += 1  # past the NUL nothing counts, up to the closing quote
+                continue
+            cut = False
         elif double:
             double = c != '"'
         elif c == "'":
@@ -612,12 +624,19 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
     readings = [segments(cmd)]
     if segments(cmd, True) != readings[0]:
         readings.append(segments(cmd, True))
-    for seg in (seg for reading in readings for seg in reading):
+    for seg in (seg for reading in readings for seg in ["\0"] + reading):
+        if seg == "\0":  # the start of a reading
+            inherit_safe, inherit_hashed = outer_safe, outer_hashed
+            continue
         pipe = stages(seg)
+        # `exec` with a redirect and no command re-points stdout for everything after it here, so where the
+        # group's own output goes no longer says where these commands print.
+        if re.match(r"\s*exec(?:\s|$)", pipe[0]) and words(pipe[0]) == [] and re.search(r"[<>]", unquoted(pipe[0])):
+            inherit_safe = inherit_hashed = False
         for idx, st in enumerate(pipe):
             fate, hash_fate = output_fate(pipe, idx), output_fate(pipe, idx, HASH_SINK_STAGE)
-            safe = fate == "safe" or (fate == "through" and outer_safe)
-            hashed = hash_fate == "safe" or (hash_fate == "through" and outer_hashed)
+            safe = fate == "safe" or (fate == "through" and inherit_safe)
+            hashed = hash_fate == "safe" or (hash_fate == "through" and inherit_hashed)
             for g in GROUP.findall(st):
                 if int(g) < len(inner):
                     check_commands(inner[int(g)], safe, hashed, depth + 1)

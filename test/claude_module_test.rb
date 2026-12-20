@@ -131,6 +131,11 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision(%(docker inspect -f=json web))
     assert_equal "deny", secret_decision(%(F='{{json .}}'; docker inspect -f"$F" web))
     assert_equal "deny", secret_decision(%(docker inspect --format '"{{json .Config}}"' web))
+    # A command substitution supplies a format the hook cannot see, in either spelling.
+    assert_equal "deny", secret_decision(%(export F='{{json .}}'; docker inspect -f"`printenv F`" web))
+    assert_equal "deny", secret_decision(%(export F='{{json .}}'; docker inspect --format "$(printenv F)" web))
+    # A second cut before the names-only cut can pick the values out.
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' web | cut -d= -f2- | cut -d= -f1))
     assert_includes secret_reason("cat .env"), "cut -d= -f1"
     # Ways round a looser check: more fields, wrapper options, quoted ">", loose or inverted patterns,
     # a sink before the reader, a tee on the way, option-only printenv.

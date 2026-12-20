@@ -176,12 +176,13 @@ def inspect_format_leaks(f: str) -> bool:
     """A docker inspect format that can print environment values.
 
     Go templates reach the environment in many spellings (pipelines, index, printf, trim markers, variables), so
-    this errs towards refusing: .Env anywhere, the whole .Config, the whole object (a bare `.`), any `$` (a
-    template variable, or a shell variable whose value the hook cannot see), and `json`, docker's alias for
+    this errs towards refusing: .Env anywhere, the whole .Config, the whole object (a bare `.`), any `$` or
+    backtick (a template variable, or a shell variable or command substitution whose value the hook cannot
+    see), and `json`, docker's alias for
     `{{json .}}`. Quoted text is not skipped, because outside an action quotes are literal text. A `with` or `if`
     on .Config only sets the context; whatever it then prints is checked by the same rules.
     """
-    if f.strip() == "json" or "$" in f:
+    if f.strip() == "json" or "$" in f or "`" in f:
         return True
     if re.search(r"\.Env\b", f):
         return True

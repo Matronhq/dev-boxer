@@ -141,6 +141,8 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision(%(docker inspect -f '{{.Config.Env}}' web # \\\n> /dev/null))
     # Both at once: the first backslash joins the name, the comment's backslash joins nothing.
     assert_equal "deny", secret_decision(%(docker inspect -f"{{.Config.E\\\nnv}}" web # \\\n> /dev/null))
+    # A comment also starts straight after a closing parenthesis, which ends a word as a space does.
+    assert_equal "deny", secret_decision(%((docker inspect -f '{{.Config.Env}}' web)# \\\n> /dev/null))
     # Any number of backslashes at the end of a stage still leaves it readable.
     assert_equal "deny", secret_decision(%(docker inspect web # \\\\\n))
     assert_equal "deny", secret_decision(%(cat .env # \\\\))

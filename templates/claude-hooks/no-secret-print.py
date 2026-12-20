@@ -253,7 +253,7 @@ def join_continuations(cmd: str) -> str:
             single = True
         elif c == '"':
             double = True
-        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;|&("):
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;|&()<>"):
             comment = True
         out.append(c)
         i += 1

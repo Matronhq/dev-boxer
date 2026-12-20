@@ -9,17 +9,21 @@ Blocks, unless the output provably goes somewhere other than the transcript:
   * reading a secret-bearing file (.env*, auth.json, .netrc, *.pem, id_rsa*, credentials, .secrets/...,
     secrets.json, secret.txt) with a printing tool (cat, grep, sed, awk, head, tail, ...);
   * dumping the environment (bare `env` / `printenv` / `export -p` / `set`, or printenv of a secret-like name);
-  * `docker compose config` and `docker inspect` without a narrowing flag (both print resolved env values).
+  * `docker compose config` and `docker inspect` without a narrowing flag (both print resolved env values), and a
+    `docker inspect --format` that prints the environment or the whole object.
 
 Allowed forms:
   * exact-key reads: grep -E '^(KEY_ONE|KEY_TWO)=' file, where every key is spelled out and followed by "=",
     and no key looks secret (TOKEN, SECRET, PASSWORD, KEY, DSN, AUTH, CREDENTIAL, PRIVATE);
   * counts and names only: grep -c/-l/-q, `| cut -d= -f1`, `| wc`, `| sha256sum`/`md5sum`;
   * sourcing (`. file`, `source file`, `--env-file file`), copying, chmod, and editing in place (sed -i);
-  * any reader whose stdout is redirected to a file.
+  * any reader whose stdout is redirected to a file (not to a terminal device, stderr or a file descriptor).
+A command inside a subshell `( ... )` or a group `{ ...; }` is read like any other, and where the group's own
+output goes (a file, a safe sink) counts for the commands inside it. Command substitutions `$( ... )` are not read.
 Fails open (allows) if it cannot parse the command, so it never blocks unrelated work.
 """
 import json
+import posixpath
 import re
 import shlex
 import sys
@@ -75,12 +79,23 @@ def deny(reason: str) -> None:
     sys.exit(0)
 
 
-def split_unquoted(text: str, seps):
-    """Split text on any of seps (longest first) outside single or double quotes."""
+def split_unquoted(text: str, seps, inside_brackets: bool = False):
+    """Split text on any of seps (longest first) outside single or double quotes; an escaped character is
+    never a quote or a separator. A lone & is the background operator only where a command can end: not as
+    part of >&, <&, &> or |&, and not inside the brackets of a substitution, an expansion or arithmetic. The
+    bracket count is only a guess at the shell's own, so the caller also reads the text with inside_brackets
+    set, where an & inside brackets does end a command."""
     out, buf, q, i = [], "", None, 0
     seps = sorted(seps, key=len, reverse=True)
+    prev = ""  # the last character read, if it was unquoted and unescaped
+    depth = 0  # open ( and ${ brackets
     while i < len(text):
         c = text[i]
+        before, prev = prev, ""
+        if c == "\\" and q != "'":
+            buf += text[i:i + 2]
+            i += 2
+            continue
         if q:
             buf += c
             if c == q:
@@ -89,39 +104,89 @@ def split_unquoted(text: str, seps):
             q = c
             buf += c
         else:
+            prev = c
             sep = next((x for x in seps if text.startswith(x, i)), None)
+            if sep == "|" and before == ">":
+                sep = None  # >| is a redirect, not a pipe
+            if sep == "&" and ((depth and not inside_brackets) or before in ("<", ">", "|")
+                               or text[i + 1:i + 2] == ">"):
+                sep = None
             if sep:
                 out.append(buf)
                 buf = ""
                 i += len(sep)
                 continue
+            if c == "(" or (c == "{" and before == "$"):
+                depth += 1
+            elif c in ")}" and depth:
+                depth -= 1
             buf += c
         i += 1
     out.append(buf)
     return [p.strip() for p in out]
 
 
-def segments(cmd: str):
-    """Commands joined by ; && || or newlines; each keeps its pipeline."""
-    return [s for s in split_unquoted(cmd, [";", "\n", "&&", "||"]) if s]
+def segments(cmd: str, inside_brackets: bool = False):
+    """Commands joined by ; && || & or newlines; each keeps its pipeline."""
+    return [s for s in split_unquoted(cmd, [";", "\n", "&&", "||", "&"], inside_brackets) if s]
 
 
 def stages(pipeline: str):
-    return split_unquoted(pipeline, ["|"])
+    # `|&` pipes stderr too; the & belongs to the pipe, not to the next stage.
+    return [re.sub(r"^&\s*", "", st) for st in split_unquoted(pipeline, ["|"])]
 
 
 def unquoted(stage: str) -> str:
     """The stage with every quoted span blanked, so quoted text never reads as shell syntax."""
-    return re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "''", stage)
+    return re.sub(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"", lambda m: m.group(0) if m.group(0)[0] == "\\" else "''",
+                  stage, flags=re.S)
+
+
+def masked(stage: str) -> str:
+    """The stage with every quoted or escaped character replaced by a letter, so that what is left of the shell's
+    own syntax (spaces, redirect operators) is exactly what was written unquoted. Splits into the same words as
+    the stage itself."""
+    out, q, i = [], None, 0
+    while i < len(stage):
+        c = stage[i]
+        if c == "\\" and q != "'":
+            out.append("QQ")
+            i += 2
+            continue
+        if q:
+            q = None if c == q else q
+            out.append("Q")
+        elif c in "'\"":
+            q = c
+            out.append("Q")
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def words(stage: str):
     """The command words after any wrappers (sudo, env, nice ...) and VAR=value assignments."""
+    # Backslashes left at the end of a stage (the end of a comment, say) escape nothing, and would stop it being read.
+    stage = re.sub(r"\\+\s*$", "", stage)
     try:
         w = shlex.split(stage, comments=False)
     except ValueError:
         return None
-    w = [a for a in w if not re.match(r"^\d*>>?|^\d*<", a)]
+    # Redirections are not arguments: neither the operator nor, when it stands alone (`> file`), its target. An
+    # operator is one only where it was written unquoted, so each word is judged by its masked spelling.
+    shape = [m for m in re.split(r"[ \t\r\n]+", masked(stage)) if m]  # the characters shlex splits on
+    if len(shape) != len(w):
+        shape = ["Q"] * len(w)  # cannot line the words up: take none of them for a redirect, so none is dropped
+    kept, skip = [], False
+    for a, m in zip(w, shape):
+        if skip:
+            skip = False
+        elif re.fullmatch(r"(?:\d*|&)(?:>>?|<<?<?|<>)[&|]?", m):
+            skip = True
+        elif not re.match(r"^(?:\d*|&)[<>]", m):
+            kept.append(a)
+    w = kept
     while w:
         head = w[0].rsplit("/", 1)[-1]
         if NAME.match(w[0]):
@@ -144,26 +209,146 @@ def words(stage: str):
     return w
 
 
-def redirected(stage: str) -> bool:
-    """stdout of this stage goes to a file (an unquoted > or >> to something other than a terminal)."""
-    m = re.search(r"(?<![0-9&<>])>>?\s*([^\s&|;<>]+)", unquoted(stage))
-    # A quoted target (blanked to '') is a file path; only an unquoted terminal device is not a file.
-    return bool(m) and m.group(1) not in ("/dev/stdout", "/dev/stderr", "/dev/tty")
+def is_terminal(path: str) -> bool:
+    """The path names a device or a file descriptor, not a file that keeps output out of the transcript. Anything
+    under /dev except /dev/null and /dev/shm, and any /proc/.../fd/N, however the path is spelled."""
+    path = posixpath.normpath(path) if path.startswith("/") else path
+    return bool(re.match(r"^/+dev/(?!null$|shm/)|^/+proc/.*/fd(?:/|$)", path))
 
 
-def output_is_safe(pipe, idx: int) -> bool:
-    """Everything stage idx prints ends up in a file or a safe sink, and nothing on the way copies it out."""
-    for st in pipe[idx:]:
+def skip_balanced(text: str, i: int) -> int:
+    """The index just past the bracket that closes the one at text[i] (or past the next backtick), reading quotes
+    and escapes; the end of the text if nothing closes it."""
+    opener, depth, q, n = text[i], 0, None, len(text)
+    closer = {"(": ")", "{": "}", "`": "`"}[opener]
+    while i < n:
+        c = text[i]
+        if c == "\\" and q != "'":  # inside single quotes a backslash is itself
+            i += 1
+        elif q:
+            q = None if c == q else q
+        elif c in "'\"":
+            q = c
+        elif c == closer and (opener == "`" and depth or opener != "`" and depth == 1):
+            return i + 1
+        elif c == opener:
+            depth += 1
+        elif c == closer:
+            depth -= 1
+        i += 1
+    return n
+
+
+def stdout_redirect(stage: str):
+    """Where this stage sends its stdout: "file", "terminal" (a terminal device, stderr, a file descriptor or a
+    process substitution, none of which keeps the output out of the transcript) or None (not redirected).
+
+    The target is read after quote removal, so `> "/dev/stdout"` is a terminal like `> /dev/stdout`. The last
+    redirect wins, as in the shell.
+    """
+    found, i, n, q = None, 0, len(stage), None
+    while i < n:
+        c = stage[i]
+        if q:
+            if c == "\\" and q == '"':
+                i += 1
+            elif c == q:
+                q = None
+        elif c == "\\":
+            i += 1
+        elif c in "'\"":
+            q = c
+        elif c == "`" or c == "(" or (c == "{" and stage[i - 1:i] == "$" and i > 0):
+            # What is written inside a substitution, an expansion or an array belongs to it, not to this stage.
+            i = skip_balanced(stage, i)
+            continue
+        elif c == ">" and stage[i - 1:i] != "<" or (c == ">" and i == 0):
+            j = i
+            while j > 0 and stage[j - 1] in "0123456789":
+                j -= 1
+            fd = stage[j:i] if j == 0 or stage[j - 1] in " \t" else ""
+            i += 1
+            if stage[i:i + 1] in (">", "|"):
+                i += 1
+            if fd == "" or fd.lstrip("0") == "1":  # 01> is 1>, however many zeros
+                rest = stage[i:].lstrip()
+                if rest.startswith("&"):
+                    target = re.match(r"&\s*([^\s&|;<>]*)", rest).group(1)
+                    if target != "1":
+                        found = "file" if target == "-" else "terminal"
+                elif rest.startswith("("):
+                    found = "terminal"
+                    i = skip_balanced(stage, stage.index("(", i))
+                else:
+                    try:
+                        target = (shlex.split(rest) or [""])[0]
+                    except ValueError:
+                        target = "/dev/stdout"
+                    found = "terminal" if is_terminal(target) or not target else "file"
+            continue
+        i += 1
+    return found
+
+
+def output_fate(pipe, idx: int, sink=None) -> str:
+    """Where the output of stage idx ends up: "safe" (a file or a safe sink), "leak" (something on the way copies
+    it out, or may), or "through" (it leaves the pipeline as the pipeline's own output)."""
+    for n, st in enumerate(pipe[idx:]):
         w = words(st) or []
         # tee copies what it reads to every file it names; a terminal device or file descriptor puts that copy in
         # the transcript whatever happens to tee's own stdout.
         if w and w[0].rsplit("/", 1)[-1] == "tee":
-            if any(re.match(r"^/dev/(?!null$)|^/proc/self/fd/", a) for a in w[1:] if not a.startswith("-")):
-                return False
-        if redirected(st):
+            if any(is_terminal(a) for a in w[1:] if not a.startswith("-")):
+                return "leak"
+        # A process substitution hands the output to another command, which may print it; so may a subshell or a
+        # group later in the pipeline, whose commands are not followed here.
+        if ">(" in unquoted(st) or (n and GROUP.search(st)):
+            return "leak"
+        to = stdout_redirect(st)
+        if to:
+            return "safe" if to == "file" else "leak"
+    last = re.sub(r"\s#[^\n]*$", "", pipe[-1].strip())  # a note after the sink changes nothing
+    return "safe" if len(pipe) - 1 > idx and (sink or SAFE_SINK_STAGE).match(last) else "through"
+
+
+# Sinks that print only a hash or a count of what they read. `cut -d= -f1` is not one for docker inspect: it passes
+# any line without an '=' (a bare value, or the second line of a multi-line value) through unchanged.
+HASH_SINK_STAGE = re.compile(r"^(?:wc|sha\d*sum|md5sum|b2sum)(?:\s+-[a-z]+)*\s*$")
+
+
+def inspect_format_leaks(f: str) -> bool:
+    """A docker inspect format that can print environment values.
+
+    Go templates reach the environment in many spellings (pipelines, index, printf, trim markers, variables), so
+    this errs towards refusing: .Env anywhere, the whole .Config, the whole object (a bare `.`), any `$` or
+    backtick (a template variable, or a shell variable or command substitution whose value the hook cannot
+    see), and `json`, docker's alias for
+    `{{json .}}`. Quoted text is not skipped, because outside an action quotes are literal text. A `with` or `if`
+    on .Config only sets the context; whatever it then prints is checked by the same rules.
+    """
+    if f == "" or f.strip() == "json" or "$" in f or "`" in f:  # an empty format prints the whole object
+        return True
+    if re.search(r"\.Env\b", f):
+        return True
+    for m in re.finditer(r"\.Config(?![.\w])", f):
+        if not re.search(r"(?:with|if)\s+$", f[:m.start()]):
             return True
-    last = pipe[-1].strip()
-    return len(pipe) - 1 > idx and bool(SAFE_SINK_STAGE.match(last))
+    return bool(re.search(r"(?<![\w\])])\.(?![\w])", f))
+
+
+def inspect_formats(w):
+    """The --format / -f templates given to docker inspect, in any of their spellings."""
+    out, args = [], w[1:]
+    for i, a in enumerate(args):
+        if a == "--":
+            break  # docker reads everything after this as a name, not an option
+        if a in ("-f", "--format") and i + 1 < len(args):
+            out.append(args[i + 1])
+        elif a.startswith("--format="):
+            out.append(a[len("--format="):])
+        elif a.startswith("-f") and len(a) > 2 and not a.startswith("--"):
+            out.append(a[3:] if a[2] == "=" else a[2:])
+    return out
 
 
 def exact_key_grep(w) -> bool:
@@ -182,15 +367,264 @@ def exact_key_grep(w) -> bool:
     return not any(SECRETISH.search(k) for k in m.group(1).split("|"))
 
 
+BACKSLASH = chr(92)
+ANSI_C = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v",
+          BACKSLASH: BACKSLASH, "'": "'", '"': '"', "?": "?"}
+
+
+def ansi_c_escape(cmd: str, i: int):
+    """The character a backslash escape at cmd[i] stands for inside $'...', and how many characters it takes."""
+    rest = cmd[i + 1:]
+    for pattern, base in ((r"x([0-9a-fA-F]{1,2})", 16), (r"u([0-9a-fA-F]{1,4})", 16), (r"U([0-9a-fA-F]{1,8})", 16),
+                          (r"([0-7]{1,3})", 8)):
+        m = re.match(pattern, rest)
+        if m:
+            try:
+                return chr(int(m.group(1), base)), 1 + m.end()
+            except (ValueError, OverflowError):
+                break
+    if rest[:1] == "c":
+        # A control character, made from what follows. Where the string ends is decided before that, pair by
+        # pair, so only these two characters are taken here and what follows is read in its own right.
+        return "", 2
+    if rest[:1] in ANSI_C:
+        return ANSI_C[rest[0]], 2
+    return cmd[i:i + 2], 2  # not an escape: the shell keeps both characters
+
+
+def join_continuations(cmd: str, comments: str = "drop") -> str:
+    """The command with its line continuations joined, as the shell joins them before it reads the words.
+
+    A # that follows a space or an operator may start a comment. After a space, a newline or a `;`, `|` or `&` it
+    almost always does. Straight after a bracket or a redirect it may be part of a word instead (after the
+    bracket that closes a substitution, say), and telling the cases apart takes more of the shell's grammar than
+    is read here. So the caller checks the command four ways:
+      "drop"   every such comment is taken out;
+      "keep"   a # straight after a bracket or a redirect is read as part of a word, and the text after it as
+               ordinary shell; the other comments are taken out;
+      "none"   no # starts a comment (inside `${ }` it never does), so a line continued after one is joined;
+      "split"  no comment is taken out: each # becomes a line break, so its text is read as commands of its own,
+               with its quote characters and backslashes removed so nothing in it can swallow what follows.
+    If any reading would print a secret the command is refused. The price is that a comment which itself holds a
+    secret-printing command is refused.
+
+    An ANSI-C string `$'...'` is decoded and rewritten as an ordinary single-quoted string, so every later step
+    reads its quotes the same way.
+
+    A backslash followed by a newline disappears, except inside single quotes and inside a comment, where the
+    shell keeps both characters. So `.Config.E\\<newline>nv` becomes `.Config.Env`, while a redirect on the line
+    after a comment that ends in a backslash stays a command of its own.
+    """
+    out, i, n = [], 0, len(cmd)
+    single = double = comment = ansi = False  # ansi: inside $'...', where a backslash escapes a quote
+    word_ended = True  # the last character read ends a word, so a # here starts a comment
+    dollar = False  # the last character kept was an unescaped $
+    while i < n:
+        c = cmd[i]
+        if comment:
+            comment = c != "\n"
+            if comment and c in "'\"`" + BACKSLASH:
+                i += 1  # in a comment these mean nothing; left in, they could swallow what follows
+                continue
+            if c == "#" and comments == "split":
+                c = "\n"  # a # inside the comment's text may be the real start of a comment
+        elif single and not ansi:
+            single = c != "'"
+        elif c == BACKSLASH:
+            if ansi:
+                # Decoded as the shell decodes it, into an ordinary single-quoted string, where a quote closes the
+                # string, stands escaped, and reopens it.
+                text, used = ansi_c_escape(cmd, i)
+                out.append(text.replace("'", "'" + BACKSLASH + "''"))
+                i += used
+                continue
+            elif cmd[i + 1:i + 2] != "\n":
+                out.append(cmd[i:i + 2])
+                word_ended = dollar = False  # an escaped character is part of a word, whatever it is
+            i += 2
+            continue
+        elif single:
+            single = ansi = c != "'"
+        elif double:
+            double = c != '"'
+        elif c == "'":
+            single, ansi = True, dollar
+            if ansi:
+                out.pop()  # the $ of $'...': from here on the string reads as an ordinary quoted one
+        elif c == '"':
+            double = True
+        elif c == "#" and word_ended and comments != "none" and (
+                comments != "keep" or i == 0 or cmd[i - 1] in " \t\n;|&"):
+            comment = True
+            if comments == "split":
+                c = "\n"
+        word_ended = not (single or double) and c in " \t\n;|&()<>"
+        dollar = c == "$" and not single
+        if comments == "split" or not comment:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+
+# What stands in the outer command for a subshell or group that ungroup() took out.
+GROUP = re.compile(r"__group_(\d{1,6})__")
+# Words after which the shell reads a new command.
+COMMAND_WORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "time"}
+
+
+def ungroup(cmd: str):
+    """The command with each outermost subshell `( ... )` and group `{ ...; }` taken out, and what they held.
+
+    The shell runs what is inside the brackets as commands of their own, so the brackets must go before a stage is
+    read: left in place they hide the program name, cling to a redirect target, or trail after a safe sink. A
+    group that holds one simple command with no redirect of its own, and begins its stage, is put back bare, so `(env) > file`
+    reads as `env > file` and `env | (wc -l)` as `env | wc -l`. Any other group becomes a `__group_N__` word,
+    and its commands are returned to be checked on their own, knowing where the group's output goes.
+
+    Brackets only open a group where the shell reads a command; `$( )`, `<( )`, `>( )`, `name=( )` and quoted or
+    escaped brackets are left as written. A bracket with no partner is left as written too. Comments are already
+    gone by the time this runs.
+    """
+    spans, stack = [], []  # stack entries: [kind, start, begins_stage]
+    single = double = False
+    at_cmd = stage_blank = True  # the next word starts a command / nothing but brackets so far in this stage
+    word, word_start, word_at_cmd = "", 0, True
+    target = False  # the next word is the target of a redirect, which changes nothing about what follows it
+    before = ""  # the word before the one being read
+    dollar = -2  # where the last unescaped $ stood
+    i, n = 0, len(cmd)
+
+    def close(kind, start, begins_stage, end):
+        if not stack:
+            spans.append((start, end, cmd[start + 1:end - 1], begins_stage))
+
+    def end_word(pos):
+        nonlocal word, at_cmd, stage_blank, target, before
+        if not word:
+            return
+        if target:
+            target, word = False, ""
+            return
+        if word == "{" and word_at_cmd:
+            stack.append(["{", word_start, stage_blank])
+            at_cmd = True
+        elif word == "}" and word_at_cmd and stack and stack[-1][0] == "{":
+            close(*stack.pop(), pos)
+            at_cmd = stage_blank = False
+        else:
+            # A command follows a keyword, `time -p`, and the name in `function name`.
+            at_cmd = word in COMMAND_WORDS or (word == "-p" and before == "time") or before == "function"
+            stage_blank = False
+        before, word = word, ""
+
+    while i < n:
+        c = cmd[i]
+        if single:
+            single = c != "'"
+        elif c == "\\":
+            if not word:
+                word_start, word_at_cmd = i, at_cmd
+            word += "\\x"
+            i += 2
+            continue
+        elif double:
+            double = c != '"'
+        elif c in "'\"":
+            single, double = c == "'", c == '"'
+            if not word:
+                word_start, word_at_cmd = i, at_cmd
+            word += "q"
+        elif c in " \t":
+            end_word(i)
+        elif c in ";\n|&":
+            end_word(i)
+            if not (c == "&" and (cmd[i - 1:i] == ">" or cmd[i + 1:i + 2] == ">")):
+                at_cmd = True
+                stage_blank = True
+        elif c == "(":
+            substitution = dollar == i - 1 or (cmd[i - 1:i] in ("<", ">", "=") and i > 0)
+            end_word(i)
+            if substitution:
+                stack.append(["sub", i, False])
+            elif at_cmd:
+                stack.append(["(", i, stage_blank])
+            else:
+                stack.append(["other", i, False])
+            at_cmd = stage_blank = True
+        elif c == ")":
+            end_word(i)
+            kind = None
+            if stack and stack[-1][0] != "{":
+                kind, start, begins_stage = stack.pop()
+                if kind == "(":
+                    close(kind, start, begins_stage, i + 1)
+            # A command can follow a closing bracket: the body of a function after `name()`, or the commands
+            # of a case branch after its pattern. Not after a substitution, which is part of a word.
+            at_cmd, stage_blank = kind != "sub", False
+        elif c in "<>":
+            # Digits just before a redirect are its file descriptor, not a word.
+            if word.isdigit():
+                word = ""
+            end_word(i)
+            target = cmd[i + 1:i + 2] != "("
+        else:
+            if not word:
+                word_start, word_at_cmd = i, at_cmd
+            word += c
+            if c == "$":
+                dollar = i
+        i += 1
+    end_word(n)
+
+    out, inner, pos = [], [], 0
+    for start, end, body, begins_stage in spans:
+        out.append(cmd[pos:start])
+        simple = re.sub(r"[\s;]+$", "", body)
+        if begins_stage and simple.strip() and not re.search(r"[;\n|&(){}#\\<>]", simple):
+            out.append(" " + simple + " ")
+        else:
+            out.append(" __group_%d__ " % len(inner))
+            inner.append(body)
+        pos = end
+    out.append(cmd[pos:])
+    return "".join(out), inner
+
+
+MAX_DEPTH = 40  # groups inside groups; far below the interpreter's own recursion limit
+BUDGET = [5000]  # groups checked for one command, over all readings: a bound on the work, not on honest commands
+
+
 def check(cmd: str) -> None:
-    for seg in segments(cmd):
+    # Read each way a # can be taken (see join_continuations): one misjudged in either direction then hides
+    # nothing.
+    for text in dict.fromkeys(join_continuations(cmd, how) for how in ("drop", "keep", "none", "split")):
+        check_commands(text, False, False)
+
+
+def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 0) -> None:
+    """Check each command. outer_safe / outer_hashed: these commands sit in a subshell or group whose own output
+    goes to a file or safe sink / to a file or a sink that prints only a hash or a count."""
+    BUDGET[0] -= 1
+    if depth > MAX_DEPTH or BUDGET[0] < 0:
+        deny("This command nests subshells or groups too deeply to be checked for printed secrets. Flatten it.")
+    cmd, inner = ungroup(cmd)
+    # Whether an & inside brackets ends a command is read both ways; see split_unquoted.
+    readings = [segments(cmd)]
+    if segments(cmd, True) != readings[0]:
+        readings.append(segments(cmd, True))
+    for seg in (seg for reading in readings for seg in reading):
         pipe = stages(seg)
         for idx, st in enumerate(pipe):
+            fate, hash_fate = output_fate(pipe, idx), output_fate(pipe, idx, HASH_SINK_STAGE)
+            safe = fate == "safe" or (fate == "through" and outer_safe)
+            hashed = hash_fate == "safe" or (hash_fate == "through" and outer_hashed)
+            for g in GROUP.findall(st):
+                if int(g) < len(inner):
+                    check_commands(inner[int(g)], safe, hashed, depth + 1)
             w = words(st)
             if not w:
                 continue
             prog = w[0].rsplit("/", 1)[-1]
-            safe = output_is_safe(pipe, idx)
             # Environment dumps.
             if prog in ("env", "printenv"):
                 operands = [a for a in w[1:] if not a.startswith("-")]
@@ -202,17 +636,27 @@ def check(cmd: str) -> None:
                 if not safe:
                     deny("This would print every shell variable, secrets included. List names only.")
             if prog == "docker" and len(w) > 2 and w[1] == "compose" and "config" in w[2:]:
-                if not any(a in w for a in ("--services", "--volumes", "--profiles", "--images", "--quiet", "-q")) and not safe:
+                if not any(a in w for a in ("--services", "--volumes", "--profiles", "--images", "--quiet", "-q")) and not hashed:
                     deny("`docker compose config` prints resolved environment values, secrets included. "
                          "Use `--services`, `--profiles` or `--images`, or redirect it to a file.")
             if prog == "docker" and len(w) > 1 and w[1] in ("inspect", "container") and "inspect" in w[1:3]:
-                if not any(a in ("-f", "--format") or a.startswith("--format=") for a in w) and not safe:
+                formats = inspect_formats(w)
+                if not formats and not hashed:
                     deny("`docker inspect` prints the container's environment, secrets included. "
                          "Use `--format` with the exact fields you need.")
+                if any(inspect_format_leaks(f) for f in formats) and not hashed:
+                    deny("This `docker inspect --format` can print the container's environment (or all of it), "
+                         "secrets included, and a filter on names does not hide every one. Ask for the exact "
+                         "non-environment fields you need, hash or count the output, or redirect it to a file.")
             # Secret files read by a printing tool.
             if prog not in READERS:
                 continue
-            files = [f for f in SECRET_FILE.findall(unquoted(st) + " " + " ".join(w[1:])) if not SAFE_FILE.search(f)]
+            # Every word of the stage after quote removal, redirect targets included: `cat < ".env"` reads it too.
+            try:
+                every = [re.sub(r"^(?:\d*|&)[<>]+[&|]?", "", t) for t in shlex.split(re.sub(r"\\+\s*$", "", st))]
+            except ValueError:
+                every = w[1:]
+            files = [f for f in SECRET_FILE.findall(unquoted(st) + " " + " ".join(every)) if not SAFE_FILE.search(f)]
             if not files:
                 continue
             if prog == "sed" and any(a.startswith("-i") or a == "--in-place" for a in w[1:]):

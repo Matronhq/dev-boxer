@@ -113,6 +113,49 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision("printenv API_KEY")
     assert_equal "deny", secret_decision("docker compose config")
     assert_equal "deny", secret_decision("docker inspect web")
+    # A format that prints the environment, with a name filter after it: the filter misses names like COMPOSER_AUTH.
+    assert_equal "deny", secret_decision(%(docker inspect web --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -v TOKEN))
+    assert_equal "deny", secret_decision(%(docker inspect --format='{{json .Config}}' web))
+    assert_equal "deny", secret_decision(%(docker container inspect -f '{{json .}}' web))
+    assert_equal "deny", secret_decision(%(docker inspect -f'{{index .Config.Env 0}}' web))
+    # Other spellings of the same output: pipelines, index, printf, trim markers, variables, the json keyword.
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{ .Config | json }}' web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{ . | json }}' web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{index .Config "Env"}}' web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{- .Config -}}' web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{printf "%v" .}}' web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{json $}}' web))
+    assert_equal "deny", secret_decision(%(docker inspect --format json web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{with .Config}}{{json .}}{{end}}' web))
+    # cut -d= -f1 passes a line with no '=', so it hides nothing from a template that prints bare values.
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{range .Config.Env}}{{println (index (split . "=") 1)}}{{end}}' web | cut -d= -f1))
+    # A multi-line value's later lines have no '=', so cut passes them through even from the plain listing.
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' web | cut -d= -f1))
+    assert_equal "deny", secret_decision(%(docker inspect -f=json web))
+    assert_equal "deny", secret_decision(%(F='{{json .}}'; docker inspect -f"$F" web))
+    assert_equal "deny", secret_decision(%(docker inspect --format '"{{json .Config}}"' web))
+    # A command substitution supplies a format the hook cannot see, in either spelling.
+    assert_equal "deny", secret_decision(%(export F='{{json .}}'; docker inspect -f"`printenv F`" web))
+    assert_equal "deny", secret_decision(%(export F='{{json .}}'; docker inspect --format "$(printenv F)" web))
+    # A name split across lines by a backslash is joined by the shell before docker sees it.
+    assert_equal "deny", secret_decision(%(docker inspect -f"{{.Config.E\\\nnv}}" web))
+    assert_equal "deny", secret_decision(%(docker inspect -f{{.Config.E\\\nnv}} web))
+    # A backslash at the end of a comment joins nothing, so the redirect on the next line is not this command's.
+    assert_equal "deny", secret_decision(%(docker inspect -f '{{.Config.Env}}' web # \\\n> /dev/null))
+    # Both at once: the first backslash joins the name, the comment's backslash joins nothing.
+    assert_equal "deny", secret_decision(%(docker inspect -f"{{.Config.E\\\nnv}}" web # \\\n> /dev/null))
+    # A comment also starts straight after a closing parenthesis, which ends a word as a space does.
+    assert_equal "deny", secret_decision(%(docker inspect -f '{{.Config.Env}}' web | (cat)# \\\n> /dev/null))
+    # An escaped parenthesis is part of a word, so the # after it starts no comment and the name is still joined.
+    assert_equal "deny", secret_decision(%[docker inspect web\\)# -f{{.Config.E\\\nnv}}])
+    # Any number of backslashes at the end of a stage still leaves it readable.
+    assert_equal "deny", secret_decision(%(docker inspect web # \\\\\n))
+    assert_equal "deny", secret_decision(%(cat .env # \\\\))
+    # A process substitution is not a file: its command prints what it is given.
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{json .Config}}' web > >(cat)))
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{json .Config}}' web | tee >(cat) | wc -c))
+    # A second cut before the names-only cut can pick the values out.
+    assert_equal "deny", secret_decision(%(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' web | cut -d= -f2- | cut -d= -f1))
     assert_includes secret_reason("cat .env"), "cut -d= -f1"
     # Ways round a looser check: more fields, wrapper options, quoted ">", loose or inverted patterns,
     # a sink before the reader, a tee on the way, option-only printenv.
@@ -148,6 +191,10 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_nil secret_decision("env FOO=1 node script.js")
     assert_nil secret_decision("docker compose config --services")
     assert_nil secret_decision(%(docker inspect -f "{{.State.Status}}" web))
+    assert_nil secret_decision(%(docker inspect -f "{{.Config.Image}} {{json .Mounts}}" web))
+    assert_nil secret_decision(%(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' web > env.txt))
+    assert_nil secret_decision(%(docker inspect --format '{{with .Config}}{{.Image}}{{end}}' web))
+    assert_nil secret_decision(%(docker inspect --format '{{json .Config}}' web | sha256sum))
     assert_nil secret_decision("cat .env.example")
     assert_nil secret_decision("cat no-secret-print.py")
     assert_nil secret_decision("ls -la .env")
@@ -155,6 +202,168 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_nil secret_decision("docker inspect web > inspect.json")
     assert_nil secret_decision("cat .env | tee a.env > b.env")
     assert_nil secret_decision(%(sed -e 's/^A=.*/A=b/' "$S/.env" > "$D/.env"))
+  end
+
+  def test_secret_hook_reads_redirect_targets_as_the_shell_does
+    skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
+    # A quoted terminal device is still a terminal, and so is a file descriptor; the last redirect wins.
+    [%(docker inspect -f '{{.Config.Env}}' web > "/dev/stdout"), %(cat .env > "/dev/stdout"), "cat .env >/dev/fd/1",
+     "cat .env > '/dev/tty'", "cat .env > out.txt > /dev/stdout", "cat .env 2>/dev/null",
+     %(cat ">x" .env)].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    [%(cat .env > "out file.txt"), "cat .env > out.txt 2>&1", "cat .env &> out.txt"].each do |command|
+      assert_nil secret_decision(command), command
+    end
+    # A > in a comment or inside a substitution is not a redirect of this command.
+    ["cat .env > /dev/tty # > out.txt", "cat .env # > out.txt", "cat .env > /dev/tty $(echo a > b)",
+     "cat .env > /dev/tty `echo a > b`", "cat .env > /dev/tty ${x:->y}", "cat .env > /dev/tty <(echo a > b)",
+     "cat .env > >(cat > out.txt)"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    assert_equal "deny", secret_decision("cat .env > out.txt $(echo 'a\\') > /dev/tty")
+    # A # inside ${ } or straight after a substitution is part of the word, so the command after it is still read.
+    ["echo ${x:-a #b}; env", "echo $(date)#x; env", "cat <(ls)#x; env", "echo $((1+1))#x; env",
+     "echo ${x:-a #b}; (env)", "echo hi # (\n(env)"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # The command is read with and without its comments, so a # misjudged either way hides nothing.
+    ["echo $(case a in a) date;; esac)#x; env", "echo $\\\n(date)#x; env", "echo $\\\n{x:-a #b}; env",
+     "echo ${x:-)} $(date)#x; env", "ls # it's a note\nenv"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # The price: a comment that itself holds a secret-printing command is refused. An ordinary note is not.
+    assert_equal "deny", secret_decision("ls # note; env")
+    assert_equal "deny", secret_decision("cat .env > out.txt # > /dev/tty")
+    assert_nil secret_decision("ls # list the files")
+    assert_nil secret_decision("cat .env > out.txt # a note")
+    assert_nil secret_decision("cat .env > out.txt $(echo a > /dev/tty)")
+    # A secret file named as a quoted input redirect is still read.
+    assert_equal "deny", secret_decision(%(cat < ".env"))
+    assert_equal "deny", secret_decision(%(grep TOKEN < '.env'))
+    # Escapes in $'...' are decoded before the command is judged.
+    assert_equal "deny", secret_decision("docker inspect -f $'{{.Config.E\\x6ev}}' web")
+    assert_equal "deny", secret_decision("docker inspect -f $'{{ .Con\\x66ig }}' web")
+    assert_equal "deny", secret_decision("cat $'.en\\166'")
+    assert_nil secret_decision("docker inspect -f $'{{.State.Status}}\\n' web")
+    # Every redirect operator is kept out of the arguments, alone or attached.
+    ["env &> /dev/tty", "env &>> /dev/tty", "env >& /dev/tty", "env >| /dev/tty", "printenv >& /dev/stderr",
+     "set >| /dev/tty"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    assert_nil secret_decision("env >| out.txt")
+    assert_equal "deny", secret_decision("echo \\>| env")
+    assert_equal "deny", secret_decision("echo '>'| env")
+    # A terminal is a terminal however its path is spelled.
+    ["cat .env > /dev/./stdout", "cat .env > /proc/thread-self/fd/1", "cat .env > /dev//tty",
+     "env | tee /dev/../dev/stderr > out.txt"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    assert_nil secret_decision("cat .env > /dev/shm/copy")
+    assert_nil secret_decision("cat .env > /dev/null")
+    # A note after a safe sink changes nothing; a quote inside a comment cannot swallow the next command.
+    assert_nil secret_decision("env | wc -l # count them")
+    assert_nil secret_decision("cat .env | cut -d= -f1 # names only")
+    assert_equal "deny", secret_decision("echo $(case a in a)# it's\n date;; esac); env")
+    assert_equal "deny", secret_decision("echo $(date)#x; env # it's")
+    assert_equal "deny", secret_decision("cat $(date)#x .env")
+    assert_equal "deny", secret_decision("cat $(date)#x \\\n.env")
+    assert_equal "deny", secret_decision("cat $(date)#x \\\n> /dev/null; env")
+    assert_nil secret_decision("echo $(date)#x \\\n'a; env' > out.txt")
+    assert_equal "deny", secret_decision("ls # note \\\nenv")
+    assert_equal "deny", secret_decision("echo $(date)#'a \\\nb'; env")
+    assert_equal "deny", secret_decision("ls # it's\ncat $(date)#x .env")
+    assert_equal "deny", secret_decision("cat ${x:- #} \\\n.env")
+    assert_equal "deny", secret_decision("cat ${x:- #} .env")
+    assert_equal "deny", secret_decision("echo $(date)#\\'; env")
+    # A quoted word that looks like a redirect is an argument, and the name after it is still read.
+    [%(printenv '<<<' SECRET_TOKEN PATH), %(printenv '>' API_KEY), %(printenv ">|" API_KEY),
+     %(printenv '&>' API_KEY)].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # More spellings of a terminal, of stdout, and of an input redirect.
+    ["env > //dev/tty", "env | tee //dev/stdout > out.txt", "cat .env > out.txt 01> /dev/tty", %(<".env" cat),
+     "<.env cat"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # A redirect belongs to its own command, not to one sent to the background before it.
+    assert_equal "deny", secret_decision("cat .env & echo done 1> out.txt")
+    assert_equal "deny", secret_decision("env & wait")
+    assert_nil secret_decision("cat .env > out.txt 2>&1 & wait")
+    assert_nil secret_decision("env |& wc -l")
+    assert_equal "deny", secret_decision("echo \\<& env")
+    assert_equal "deny", secret_decision("echo \\|& env")
+    # An & inside arithmetic, an expansion or a substitution does not end the command.
+    assert_equal "deny", secret_decision("cat $((1 & 1)) .env")
+    assert_equal "deny", secret_decision("cat ${x:-a & b} .env")
+    # Brackets the hook miscounts do not hide a command sent to the background.
+    assert_equal "deny", secret_decision("echo ${x:-(} & env")
+    assert_equal "deny", secret_decision("echo ${x:-(} & cat .env")
+    assert_equal "deny", secret_decision("cat .env > out.txt 000001> /dev/tty")
+    assert_equal "deny", secret_decision("cat .env > out.txt \u00b2> /dev/tty; env")
+    assert_equal "deny", secret_decision("printenv '>'\fx API_KEY")
+    # Odd inputs are refused or read, never waved through.
+    assert_equal "deny", secret_decision("echo $'a\\c\\'b'; env")
+    assert_equal "deny", secret_decision("echo __group_#{'9' * 4301}__; env")
+    assert_equal "deny", secret_decision("docker inspect --format '' web")
+    assert_equal "deny", secret_decision("docker inspect --format='' web")
+    assert_equal "deny", secret_decision("docker inspect -f '' web")
+    # Commands that print a whole object need a hash or a count: `cut -d= -f1` passes lines without an "=".
+    assert_equal "deny", secret_decision("docker inspect web | cut -d= -f1")
+    assert_equal "deny", secret_decision("docker compose config | cut -d= -f1")
+    assert_nil secret_decision("docker inspect web | wc -c")
+    # After `--` docker reads names, not options, so this prints the whole of web.
+    assert_equal "deny", secret_decision("docker inspect -- -f'{{.State.Status}}' web")
+    assert_nil secret_decision("docker inspect -f '{{.State.Status}}' -- web")
+    # In $'...' a backslash escapes a quote, so the comment after it is a comment and the next line a command.
+    assert_equal "deny", secret_decision("echo $'a\\'' # '\\\ndocker inspect web")
+    # An escaped $ does not start such a string.
+    assert_equal "deny", secret_decision("echo \\$'a\\'; (env)")
+    assert_nil secret_decision("echo \\$' (env)'")
+  end
+
+  def test_secret_hook_reads_commands_inside_subshells_and_groups
+    skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
+    # The brackets hide nothing: the command inside is read like any other.
+    ["(env)", "( printenv )", "{ env; }", "(cd dir && env)", "( (env) )", "{ { env; }; }", "(cat .env)",
+     "(docker inspect web)", "(docker compose config)", "cd dir && (ls; env)", "if (env); then echo yes; fi",
+     "! (env)", "true & (env)", "(env\n)", "{ env\n}", "( # a note )\n env )", "f() { env; }; f",
+     "case $x in a) (env);; esac"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # A bracket does not cling to a redirect target or hide a terminal device.
+    assert_equal "deny", secret_decision("(env > /dev/stdout)")
+    assert_equal "deny", secret_decision("env > /dev/stdout")
+    assert_equal "deny", secret_decision("(env | tee /dev/tty) > out.txt")
+    # Where the group's output goes decides for the commands inside it.
+    ["(env | wc -l)", "(env) | wc -l", "env | (wc -l)", "(env) > out.txt", "(env)>out.txt",
+     "{ env; cat .env; } > out.txt", "{ env; cat .env; } | sha256sum", "( cat .env ) > /tmp/out",
+     "(env > out.txt) | cat", "(env) 2>&1 | wc -l", "(grep -E '^(APP_ENV)=' .env)",
+     "(docker inspect -f '{{.Config.Env}}' web) | sha256sum"].each do |command|
+      assert_nil secret_decision(command), command
+    end
+    assert_equal "deny", secret_decision("env | (cat)")
+    assert_equal "deny", secret_decision("env | { cat; tee /dev/tty; } > out.txt")
+    assert_equal "deny", secret_decision("(docker inspect -f '{{.Config.Env}}' web) | cut -d= -f1")
+    # Forms that put a group where a command is read: after a redirect, `time -p`, `function name`, a case pattern.
+    ["> /dev/stdout (env)", "2>/dev/null { env; }", "time -p (env)", "function leak { env; }; leak",
+     "case $x in (a) (env);; esac", "case $x in b) ls;; (a) (env);; esac", "f() (env); f"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # A command inside a group that writes to the terminal or to stderr has already printed, whatever the group does.
+    ["(env > /dev/tty) > out.txt", "(env >&2) | wc -l", "{ cat .env 1>&2; } > out.txt"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # tee to the shell's own descriptors prints, whatever the group around it does.
+    assert_equal "deny", secret_decision("{ true; env | tee /proc/$$/fd/2; } > out.txt")
+    # Nesting too deep to follow is refused, not waved through.
+    assert_equal "deny", secret_decision("{ " * 1100 + "true; " + "}; " * 1100 + "env")
+    assert_equal "deny", secret_decision("( " * 60 + "ls" + " )" * 60)
+    # Brackets that are not grouping are left alone: escaped, quoted, arrays, substitutions, find's {}.
+    ["echo \\(env\\)", "echo '(env)'", "docker inspect web\\) > out.txt", "names=(a b); echo ${names[0]}",
+     "echo $(date)", "find . -name '*.rb' -exec wc -l {} \\;", "(ls)", "{ ls; }"].each do |command|
+      assert_nil secret_decision(command), command
+    end
   end
 
   def test_volume_guard_denies_deleting_docker_volumes

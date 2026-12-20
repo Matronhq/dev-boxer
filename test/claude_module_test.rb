@@ -343,6 +343,8 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "{ eval \"'exec' >&2\"; env; } > out.txt", "x=$(true)foo env", "x=$(true)foo cat .env",
      "cat if coproc { .env if }", "cat if { .env; }", "cat function x { .env; }", "cat time -p { .env; }",
      "if { true; } then { env; } fi", "case $x in (a) env;; esac",
+     "case $x in @(a) ) env;; esac", "case $x in a) ls;; @(b) ) cat .env;; esac", "case $x in a | b ) env;; esac",
+     "case $x in @(a)) env;; esac", "case $x in a) ls;; +(b))cat .env;; esac",
      "{ trap 'exec >&2' DEBUG; env; } > out.txt", "{ trap 'eval \"exec >&2\"' DEBUG; : ; cat .env; } > out.txt"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end

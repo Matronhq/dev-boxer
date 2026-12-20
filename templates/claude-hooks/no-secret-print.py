@@ -225,6 +225,9 @@ def words(stage: str):
                 # The command written straight after the pattern; quoted, its end is the best that can be told.
                 text = w[0][-len(tail):] if "Q" not in tail else w[0].rsplit(")", 1)[-1] or w[0]
                 w, spelt = [text] + w[1:], ["Q"] + spelt[1:]
+        elif spelt[1:2] == [")"]:
+            # A pattern whose own brackets are balanced, `@(a|b) )`, or the last of several, `a | b )`.
+            w, spelt = w[2:], spelt[2:]
         elif GROUP.fullmatch(w[0]) and w[1:2] and w[1] in KEYWORDS:
             # A group as the condition, `if (true) then env`: the command is what follows the keyword.
             w, spelt = w[1:], spelt[1:]

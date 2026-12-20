@@ -668,9 +668,11 @@ def exec_redirects(stage: str) -> bool:
     redirect attached. The price is a refusal when exec is only an argument (`echo exec > file`) or cannot reach
     the commands that follow (in a pipeline stage, in a function that is defined but not called)."""
     try:
-        parts = [b for a in shlex.split(re.sub(r"\\+\s*$", "", stage)) for b in re.split(r"[<>&;()\s]", a)]
-        names = [b.rsplit("/", 1)[-1] for b in parts]
-        named, quoted = "exec" in names, "eval" in names
+        args = shlex.split(re.sub(r"\\+\s*$", "", stage))
+        quoted = "eval" in [b.rsplit("/", 1)[-1] for a in args for b in re.split(r"[<>&;()]", a)]
+        # Under eval the spaces inside a quoted argument separate words too; elsewhere they are part of one.
+        parts = [b for a in args for b in re.split(r"[<>&;()\s]" if quoted else r"[<>&;()]", a)]
+        named = "exec" in [b.rsplit("/", 1)[-1] for b in parts]
     except ValueError:
         named, quoted = "exec" in stage, "eval" in stage
     # eval runs its arguments in this shell, so there a quoted redirect is a redirect all the same.

@@ -79,11 +79,16 @@ def deny(reason: str) -> None:
 
 
 def split_unquoted(text: str, seps):
-    """Split text on any of seps (longest first) outside single or double quotes."""
+    """Split text on any of seps (longest first) outside single or double quotes; an escaped character is
+    never a quote or a separator."""
     out, buf, q, i = [], "", None, 0
     seps = sorted(seps, key=len, reverse=True)
     while i < len(text):
         c = text[i]
+        if c == "\\" and q != "'":
+            buf += text[i:i + 2]
+            i += 2
+            continue
         if q:
             buf += c
             if c == q:
@@ -115,7 +120,8 @@ def stages(pipeline: str):
 
 def unquoted(stage: str) -> str:
     """The stage with every quoted span blanked, so quoted text never reads as shell syntax."""
-    return re.sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "''", stage)
+    return re.sub(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"", lambda m: m.group(0) if m.group(0)[0] == "\\" else "''",
+                  stage, flags=re.S)
 
 
 def words(stage: str):
@@ -161,6 +167,29 @@ def words(stage: str):
 TERMINAL = re.compile(r"^/dev/(?:stdout|stderr|tty|console|fd/|pts/)|^/proc/(?:self|\d+)/fd/")
 
 
+def skip_balanced(text: str, i: int) -> int:
+    """The index just past the bracket that closes the one at text[i] (or past the next backtick), reading quotes
+    and escapes; the end of the text if nothing closes it."""
+    opener, depth, q, n = text[i], 0, None, len(text)
+    closer = {"(": ")", "{": "}", "`": "`"}[opener]
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 1
+        elif q:
+            q = None if c == q else q
+        elif c in "'\"":
+            q = c
+        elif c == closer and (opener == "`" and depth or opener != "`" and depth == 1):
+            return i + 1
+        elif c == opener:
+            depth += 1
+        elif c == closer:
+            depth -= 1
+        i += 1
+    return n
+
+
 def stdout_redirect(stage: str):
     """Where this stage sends its stdout: "file", "terminal" (a terminal device, stderr, a file descriptor or a
     process substitution, none of which keeps the output out of the transcript) or None (not redirected).
@@ -180,6 +209,10 @@ def stdout_redirect(stage: str):
             i += 1
         elif c in "'\"":
             q = c
+        elif c == "`" or c == "(" or (c == "{" and stage[i - 1:i] == "$" and i > 0):
+            # What is written inside a substitution, an expansion or an array belongs to it, not to this stage.
+            i = skip_balanced(stage, i)
+            continue
         elif c == ">" and stage[i - 1:i] != "<" or (c == ">" and i == 0):
             j = i
             while j > 0 and stage[j - 1].isdigit():
@@ -196,6 +229,7 @@ def stdout_redirect(stage: str):
                         found = "file" if target == "-" else "terminal"
                 elif rest.startswith("("):
                     found = "terminal"
+                    i = skip_balanced(stage, stage.index("(", i))
                 else:
                     try:
                         target = (shlex.split(rest) or [""])[0]
@@ -285,7 +319,10 @@ def exact_key_grep(w) -> bool:
 
 
 def join_continuations(cmd: str) -> str:
-    """The command with its line continuations joined, as the shell joins them before it reads the words.
+    """The command with its line continuations joined, as the shell joins them before it reads the words, and
+    with its comments taken out, so nothing written in a comment is read as part of a command. An ANSI-C
+    string `$'...'`, where a backslash escapes a quote, is rewritten as an ordinary single-quoted string, so every
+    later step reads its quotes the same way.
 
     A backslash followed by a newline disappears, except inside single quotes and inside a comment, where the
     shell keeps both characters. So `.Config.E\\<newline>nv` becomes `.Config.Env`, while a redirect on the line
@@ -294,6 +331,7 @@ def join_continuations(cmd: str) -> str:
     out, i, n = [], 0, len(cmd)
     single = double = comment = ansi = False  # ansi: inside $'...', where a backslash escapes a quote
     word_ended = True  # the last character read ends a word, so a # here starts a comment
+    dollar = -2  # where the last unescaped $ stood
     while i < n:
         c = cmd[i]
         if comment:
@@ -301,7 +339,10 @@ def join_continuations(cmd: str) -> str:
         elif single and not ansi:
             single = c != "'"
         elif c == "\\":
-            if cmd[i + 1:i + 2] != "\n" or ansi:
+            if ansi:
+                # Written as an ordinary single-quoted string, an escaped quote closes it, stands escaped, reopens.
+                out.append("'\\''" if cmd[i + 1:i + 2] == "'" else cmd[i:i + 2])
+            elif cmd[i + 1:i + 2] != "\n":
                 out.append(cmd[i:i + 2])
                 word_ended = False  # an escaped character is part of a word, whatever it is
             i += 2
@@ -311,13 +352,18 @@ def join_continuations(cmd: str) -> str:
         elif double:
             double = c != '"'
         elif c == "'":
-            single, ansi = True, cmd[i - 1:i] == "$" and i > 0
+            single, ansi = True, dollar == i - 1
+            if ansi:
+                out.pop()  # the $ of $'...': from here on the string reads as an ordinary quoted one
         elif c == '"':
             double = True
         elif c == "#" and word_ended:
             comment = True
         word_ended = not (single or double) and c in " \t\n;|&()<>"
-        out.append(c)
+        if c == "$":
+            dollar = i
+        if not comment:
+            out.append(c)
         i += 1
     return "".join(out)
 
@@ -341,11 +387,12 @@ def ungroup(cmd: str):
     escaped brackets are left as written. A bracket with no partner is left as written too.
     """
     spans, stack = [], []  # stack entries: [kind, start, begins_stage]
-    single = double = comment = ansi = False
+    single = double = comment = False
     at_cmd = stage_blank = True  # the next word starts a command / nothing but brackets so far in this stage
     word, word_start, word_at_cmd = "", 0, True
     target = False  # the next word is the target of a redirect, which changes nothing about what follows it
     before = ""  # the word before the one being read
+    dollar = -2  # where the last unescaped $ stood
     i, n = 0, len(cmd)
 
     def close(kind, start, begins_stage, end):
@@ -378,7 +425,7 @@ def ungroup(cmd: str):
             if comment:
                 i += 1
                 continue
-        if single and not ansi:
+        if single:
             single = c != "'"
         elif c == "\\":
             if not word:
@@ -386,13 +433,10 @@ def ungroup(cmd: str):
             word += "\\x"
             i += 2
             continue
-        elif single:
-            single = ansi = c != "'"
         elif double:
             double = c != '"'
         elif c in "'\"":
             single, double = c == "'", c == '"'
-            ansi = single and cmd[i - 1:i] == "$" and i > 0
             if not word:
                 word_start, word_at_cmd = i, at_cmd
             word += "q"
@@ -407,7 +451,7 @@ def ungroup(cmd: str):
                 # A lone & does not end a stage as stages are read here, so a group after it is not put back bare.
                 stage_blank = c != "&" or cmd[i - 1:i] == "&" or cmd[i + 1:i + 2] == "&"
         elif c == "(":
-            substitution = cmd[i - 1:i] in ("$", "<", ">", "=") and i > 0
+            substitution = dollar == i - 1 or (cmd[i - 1:i] in ("<", ">", "=") and i > 0)
             end_word(i)
             if substitution:
                 stack.append(["sub", i, False])
@@ -436,6 +480,8 @@ def ungroup(cmd: str):
             if not word:
                 word_start, word_at_cmd = i, at_cmd
             word += c
+            if c == "$":
+                dollar = i
         i += 1
     end_word(n)
 

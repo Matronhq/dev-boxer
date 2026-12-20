@@ -211,6 +211,14 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     [%(cat .env > "out file.txt"), "cat .env > out.txt 2>&1", "cat .env &> out.txt"].each do |command|
       assert_nil secret_decision(command), command
     end
+    # A > in a comment or inside a substitution is not a redirect of this command.
+    ["cat .env > /dev/tty # > out.txt", "cat .env # > out.txt", "cat .env > /dev/tty $(echo a > b)",
+     "cat .env > /dev/tty `echo a > b`", "cat .env > /dev/tty ${x:->y}", "cat .env > /dev/tty <(echo a > b)",
+     "cat .env > >(cat > out.txt)"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    assert_nil secret_decision("cat .env > out.txt # > /dev/tty")
+    assert_nil secret_decision("cat .env > out.txt $(echo a > /dev/tty)")
     # Commands that print a whole object need a hash or a count: `cut -d= -f1` passes lines without an "=".
     assert_equal "deny", secret_decision("docker inspect web | cut -d= -f1")
     assert_equal "deny", secret_decision("docker compose config | cut -d= -f1")
@@ -220,6 +228,9 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_nil secret_decision("docker inspect -f '{{.State.Status}}' -- web")
     # In $'...' a backslash escapes a quote, so the comment after it is a comment and the next line a command.
     assert_equal "deny", secret_decision("echo $'a\\'' # '\\\ndocker inspect web")
+    # An escaped $ does not start such a string.
+    assert_equal "deny", secret_decision("echo \\$'a\\'; (env)")
+    assert_nil secret_decision("echo \\$' (env)'")
   end
 
   def test_secret_hook_reads_commands_inside_subshells_and_groups

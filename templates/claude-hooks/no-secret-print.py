@@ -356,10 +356,11 @@ def join_continuations(cmd: str, comments: str = "drop") -> str:
     A # that follows a space or an operator may start a comment. After a space, a newline or a `;`, `|` or `&` it
     almost always does. Straight after a bracket or a redirect it may be part of a word instead (after the
     bracket that closes a substitution, say), and telling the cases apart takes more of the shell's grammar than
-    is read here. So the caller checks the command three ways:
+    is read here. So the caller checks the command four ways:
       "drop"   every such comment is taken out;
       "keep"   a # straight after a bracket or a redirect is read as part of a word, and the text after it as
                ordinary shell; the other comments are taken out;
+      "none"   no # starts a comment (inside `${ }` it never does), so a line continued after one is joined;
       "split"  no comment is taken out: each # becomes a line break, so its text is read as commands of its own,
                with its quote characters and backslashes removed so nothing in it can swallow what follows.
     If any reading would print a secret the command is refused. The price is that a comment which itself holds a
@@ -410,7 +411,8 @@ def join_continuations(cmd: str, comments: str = "drop") -> str:
                 out.pop()  # the $ of $'...': from here on the string reads as an ordinary quoted one
         elif c == '"':
             double = True
-        elif c == "#" and word_ended and (comments != "keep" or i == 0 or cmd[i - 1] in " \t\n;|&"):
+        elif c == "#" and word_ended and comments != "none" and (
+                comments != "keep" or i == 0 or cmd[i - 1] in " \t\n;|&"):
             comment = True
             if comments == "split":
                 c = "\n"
@@ -551,9 +553,9 @@ MAX_DEPTH = 40  # groups inside groups; far below the interpreter's own recursio
 
 
 def check(cmd: str) -> None:
-    # Read without its comments, with them, and with each as a command of its own: a # misjudged either way
-    # then hides nothing.
-    for text in dict.fromkeys(join_continuations(cmd, how) for how in ("drop", "keep", "split")):
+    # Read each way a # can be taken (see join_continuations): one misjudged in either direction then hides
+    # nothing.
+    for text in dict.fromkeys(join_continuations(cmd, how) for how in ("drop", "keep", "none", "split")):
         check_commands(text, False, False)
 
 

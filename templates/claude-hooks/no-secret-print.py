@@ -118,6 +118,8 @@ def unquoted(stage: str) -> str:
 
 def words(stage: str):
     """The command words after any wrappers (sudo, env, nice ...) and VAR=value assignments."""
+    # A backslash left at the end of a line (a continuation whose next line is another stage here) escapes nothing.
+    stage = re.sub(r"\\\s*$", "", stage)
     try:
         w = shlex.split(stage, comments=False)
     except ValueError:
@@ -226,9 +228,20 @@ def exact_key_grep(w) -> bool:
 
 
 def check(cmd: str) -> None:
-    # The shell joins a line ended by a backslash to the next one before it reads the words, so `.Config.E\<newline>nv`
-    # is `.Config.Env`. Join them here too, so a name cannot be hidden by splitting it across lines.
-    cmd = cmd.replace("\\\n", "")
+    """Deny the command if it prints secrets as written, or with its backslash line continuations joined.
+
+    The shell joins a line ended by a backslash to the next one before it reads the words, so
+    `.Config.E\\<newline>nv` is `.Config.Env`: the joined reading catches a name split across lines. The shell does
+    not join inside a comment or single quotes, where joining could make a command look redirected when it is
+    not, so the command is checked as written too, and either reading can refuse it.
+    """
+    check_reading(cmd)
+    joined = cmd.replace("\\\n", "")
+    if joined != cmd:
+        check_reading(joined)
+
+
+def check_reading(cmd: str) -> None:
     for seg in segments(cmd):
         pipe = stages(seg)
         for idx, st in enumerate(pipe):

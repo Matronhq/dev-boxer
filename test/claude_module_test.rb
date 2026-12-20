@@ -137,6 +137,8 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     # A name split across lines by a backslash is joined by the shell before docker sees it.
     assert_equal "deny", secret_decision(%(docker inspect -f"{{.Config.E\\\nnv}}" web))
     assert_equal "deny", secret_decision(%(docker inspect -f{{.Config.E\\\nnv}} web))
+    # A backslash at the end of a comment joins nothing, so the redirect on the next line is not this command's.
+    assert_equal "deny", secret_decision(%(docker inspect -f '{{.Config.Env}}' web # \\\n> /dev/null))
     # A process substitution is not a file: its command prints what it is given.
     assert_equal "deny", secret_decision(%(docker inspect --format '{{json .Config}}' web > >(cat)))
     assert_equal "deny", secret_decision(%(docker inspect --format '{{json .Config}}' web | tee >(cat) | wc -c))

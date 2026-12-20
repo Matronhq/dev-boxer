@@ -196,12 +196,17 @@ def words(stage: str):
         # A keyword that opens or continues a compound command is followed by a command: `do env`, `then env`,
         # `! env`. So is a case pattern, `a) env`. Quoted, these are ordinary command names, and taking them for
         # keywords only refuses more.
-        if w[0] in KEYWORDS or (w[0].endswith(")") and len(w) > 1):
+        if w[0] in KEYWORDS:
             w = w[1:]
+            continue
+        if ")" in w[0]:
+            # The end of a case pattern; the command may be written straight after it, `a)env`.
+            tail = w[0].rsplit(")", 1)[1]
+            w = ([tail] if tail else []) + w[1:]
             continue
         if w[0] == "case" and "in" in w[1:]:
             w = w[w.index("in") + 1:]
-            while w and not w[0].endswith(")"):
+            while w and ")" not in w[0]:
                 w = w[1:]
             continue
         head = w[0].rsplit("/", 1)[-1]
@@ -551,7 +556,9 @@ def ungroup(cmd: str):
             at_cmd = stage_blank = False
         else:
             # A command follows a keyword, `time -p`, and the name in `function name`.
-            at_cmd = word in COMMAND_WORDS or (word == "-p" and before == "time") or before == "function"
+            # So does `coproc`, with or without a name before a group.
+            at_cmd = (word in COMMAND_WORDS or (word == "-p" and before == "time") or before == "function"
+                      or word == "coproc" or before == "coproc")
             stage_blank = False
         before, word = word, ""
 

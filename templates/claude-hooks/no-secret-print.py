@@ -174,7 +174,7 @@ def skip_balanced(text: str, i: int) -> int:
     closer = {"(": ")", "{": "}", "`": "`"}[opener]
     while i < n:
         c = text[i]
-        if c == "\\":
+        if c == "\\" and q != "'":  # inside single quotes a backslash is itself
             i += 1
         elif q:
             q = None if c == q else q
@@ -332,8 +332,11 @@ def join_continuations(cmd: str) -> str:
     single = double = comment = ansi = False  # ansi: inside $'...', where a backslash escapes a quote
     word_ended = True  # the last character read ends a word, so a # here starts a comment
     dollar = -2  # where the last unescaped $ stood
+    braces = 0  # how many ${ ... } expansions are open; a # inside one is never a comment
+    parens = []  # for each open bracket, whether it is a substitution: $( <( >(
     while i < n:
         c = cmd[i]
+        closed_substitution = False
         if comment:
             comment = c != "\n"
         elif single and not ansi:
@@ -357,9 +360,17 @@ def join_continuations(cmd: str) -> str:
                 out.pop()  # the $ of $'...': from here on the string reads as an ordinary quoted one
         elif c == '"':
             double = True
-        elif c == "#" and word_ended:
+        elif c == "#" and word_ended and not braces:
             comment = True
-        word_ended = not (single or double) and c in " \t\n;|&()<>"
+        elif c == "{" and dollar == i - 1:
+            braces += 1
+        elif c == "}" and braces:
+            braces -= 1
+        elif c == "(":
+            parens.append(dollar == i - 1 or cmd[i - 1:i] in ("<", ">"))
+        elif c == ")" and parens:
+            closed_substitution = parens.pop()  # what follows it is still the same word
+        word_ended = not (single or double or closed_substitution) and c in " \t\n;|&()<>"
         if c == "$":
             dollar = i
         if not comment:
@@ -384,10 +395,11 @@ def ungroup(cmd: str):
     and its commands are returned to be checked on their own, knowing where the group's output goes.
 
     Brackets only open a group where the shell reads a command; `$( )`, `<( )`, `>( )`, `name=( )` and quoted or
-    escaped brackets are left as written. A bracket with no partner is left as written too.
+    escaped brackets are left as written. A bracket with no partner is left as written too. Comments are already
+    gone by the time this runs.
     """
     spans, stack = [], []  # stack entries: [kind, start, begins_stage]
-    single = double = comment = False
+    single = double = False
     at_cmd = stage_blank = True  # the next word starts a command / nothing but brackets so far in this stage
     word, word_start, word_at_cmd = "", 0, True
     target = False  # the next word is the target of a redirect, which changes nothing about what follows it
@@ -420,11 +432,6 @@ def ungroup(cmd: str):
 
     while i < n:
         c = cmd[i]
-        if comment:
-            comment = c != "\n"
-            if comment:
-                i += 1
-                continue
         if single:
             single = c != "'"
         elif c == "\\":
@@ -440,8 +447,6 @@ def ungroup(cmd: str):
             if not word:
                 word_start, word_at_cmd = i, at_cmd
             word += "q"
-        elif c == "#" and not word:
-            comment = True
         elif c in " \t":
             end_word(i)
         elif c in ";\n|&":

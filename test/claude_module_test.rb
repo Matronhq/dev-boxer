@@ -217,6 +217,13 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "cat .env > >(cat > out.txt)"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
+    assert_equal "deny", secret_decision("cat .env > out.txt $(echo 'a\\') > /dev/tty")
+    # A # inside ${ } or straight after a substitution is part of the word, so the command after it is still read.
+    ["echo ${x:-a #b}; env", "echo $(date)#x; env", "cat <(ls)#x; env", "echo $((1+1))#x; env",
+     "echo ${x:-a #b}; (env)", "echo hi # (\n(env)"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    assert_nil secret_decision("(ls)# note; env")
     assert_nil secret_decision("cat .env > out.txt # > /dev/tty")
     assert_nil secret_decision("cat .env > out.txt $(echo a > /dev/tty)")
     # Commands that print a whole object need a hash or a count: `cut -d= -f1` passes lines without an "=".

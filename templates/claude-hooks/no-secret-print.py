@@ -18,6 +18,8 @@ Allowed forms:
   * counts and names only: grep -c/-l/-q, `| cut -d= -f1`, `| wc`, `| sha256sum`/`md5sum`;
   * sourcing (`. file`, `source file`, `--env-file file`), copying, chmod, and editing in place (sed -i);
   * any reader whose stdout is redirected to a file.
+A command inside a subshell `( ... )` or a group `{ ...; }` is read like any other, and where the group's own
+output goes (a file, a safe sink) counts for the commands inside it. Command substitutions `$( ... )` are not read.
 Fails open (allows) if it cannot parse the command, so it never blocks unrelated work.
 """
 import json
@@ -124,7 +126,16 @@ def words(stage: str):
         w = shlex.split(stage, comments=False)
     except ValueError:
         return None
-    w = [a for a in w if not re.match(r"^\d*>>?|^\d*<", a)]
+    # Redirections are not arguments: neither the operator nor, when it stands alone (`> file`), its target.
+    kept, skip = [], False
+    for a in w:
+        if skip:
+            skip = False
+        elif re.fullmatch(r"\d*(?:>>?|<)&?", a):
+            skip = True
+        elif not re.match(r"^\d*>>?|^\d*<", a):
+            kept.append(a)
+    w = kept
     while w:
         head = w[0].rsplit("/", 1)[-1]
         if NAME.match(w[0]):
@@ -155,22 +166,24 @@ def redirected(stage: str) -> bool:
     return bool(m) and m.group(1) not in ("/dev/stdout", "/dev/stderr", "/dev/tty") and not m.group(1).startswith("(")
 
 
-def output_is_safe(pipe, idx: int, sink=None) -> bool:
-    """Everything stage idx prints ends up in a file or a safe sink, and nothing on the way copies it out."""
-    for st in pipe[idx:]:
+def output_fate(pipe, idx: int, sink=None) -> str:
+    """Where the output of stage idx ends up: "safe" (a file or a safe sink), "leak" (something on the way copies
+    it out, or may), or "through" (it leaves the pipeline as the pipeline's own output)."""
+    for n, st in enumerate(pipe[idx:]):
         w = words(st) or []
         # tee copies what it reads to every file it names; a terminal device or file descriptor puts that copy in
         # the transcript whatever happens to tee's own stdout.
         if w and w[0].rsplit("/", 1)[-1] == "tee":
             if any(re.match(r"^/dev/(?!null$)|^/proc/self/fd/", a) for a in w[1:] if not a.startswith("-")):
-                return False
-        # A process substitution hands the output to another command, which may print it.
-        if ">(" in unquoted(st):
-            return False
+                return "leak"
+        # A process substitution hands the output to another command, which may print it; so may a subshell or a
+        # group later in the pipeline, whose commands are not followed here.
+        if ">(" in unquoted(st) or (n and GROUP.search(st)):
+            return "leak"
         if redirected(st):
-            return True
+            return "safe"
     last = pipe[-1].strip()
-    return len(pipe) - 1 > idx and bool((sink or SAFE_SINK_STAGE).match(last))
+    return "safe" if len(pipe) - 1 > idx and (sink or SAFE_SINK_STAGE).match(last) else "through"
 
 
 # Sinks that print only a hash or a count of what they read. `cut -d= -f1` is not one for docker inspect: it passes
@@ -263,15 +276,143 @@ def join_continuations(cmd: str) -> str:
     return "".join(out)
 
 
+# What stands in the outer command for a subshell or group that ungroup() took out.
+GROUP = re.compile(r"__group_(\d+)__")
+# Words after which the shell reads a new command.
+COMMAND_WORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "time"}
+
+
+def ungroup(cmd: str):
+    """The command with each outermost subshell `( ... )` and group `{ ...; }` taken out, and what they held.
+
+    The shell runs what is inside the brackets as commands of their own, so the brackets must go before a stage is
+    read: left in place they hide the program name, cling to a redirect target, or trail after a safe sink. A
+    group that holds one simple command and begins its stage is put back without its brackets, so `(env) > file`
+    reads as `env > file` and `env | (wc -l)` as `env | wc -l`. Any other group becomes a `__group_N__` word,
+    and its commands are returned to be checked on their own, knowing where the group's output goes.
+
+    Brackets only open a group where the shell reads a command; `$( )`, `<( )`, `>( )`, `name=( )` and quoted or
+    escaped brackets are left as written. A bracket with no partner is left as written too.
+    """
+    spans, stack = [], []  # stack entries: [kind, start, begins_stage]
+    single = double = comment = False
+    at_cmd = stage_blank = True  # the next word starts a command / nothing but brackets so far in this stage
+    word, word_start, word_at_cmd = "", 0, True
+    i, n = 0, len(cmd)
+
+    def close(kind, start, begins_stage, end):
+        if not stack:
+            spans.append((start, end, cmd[start + 1:end - 1], begins_stage))
+
+    def end_word(pos):
+        nonlocal word, at_cmd, stage_blank
+        if not word:
+            return
+        if word == "{" and word_at_cmd:
+            stack.append(["{", word_start, stage_blank])
+            at_cmd = True
+        elif word == "}" and word_at_cmd and stack and stack[-1][0] == "{":
+            close(*stack.pop(), pos)
+            at_cmd = stage_blank = False
+        else:
+            at_cmd = word in COMMAND_WORDS
+            stage_blank = False
+        word = ""
+
+    while i < n:
+        c = cmd[i]
+        if comment:
+            comment = c != "\n"
+            if comment:
+                i += 1
+                continue
+        if single:
+            single = c != "'"
+        elif c == "\\":
+            if not word:
+                word_start, word_at_cmd = i, at_cmd
+            word += "\\x"
+            i += 2
+            continue
+        elif double:
+            double = c != '"'
+        elif c in "'\"":
+            single, double = c == "'", c == '"'
+            if not word:
+                word_start, word_at_cmd = i, at_cmd
+            word += "q"
+        elif c == "#" and not word:
+            comment = True
+        elif c in " \t":
+            end_word(i)
+        elif c in ";\n|&":
+            end_word(i)
+            if not (c == "&" and (cmd[i - 1:i] == ">" or cmd[i + 1:i + 2] == ">")):
+                at_cmd = True
+                # A lone & does not end a stage as stages are read here, so a group after it is not put back bare.
+                stage_blank = c != "&" or cmd[i - 1:i] == "&" or cmd[i + 1:i + 2] == "&"
+        elif c == "(":
+            substitution = cmd[i - 1:i] in ("$", "<", ">", "=") and i > 0
+            end_word(i)
+            if at_cmd and not substitution:
+                stack.append(["(", i, stage_blank])
+            else:
+                stack.append(["other", i, False])
+            at_cmd = stage_blank = True
+        elif c == ")":
+            end_word(i)
+            if stack and stack[-1][0] != "{":
+                kind, start, begins_stage = stack.pop()
+                if kind == "(":
+                    close(kind, start, begins_stage, i + 1)
+                # After `name()` comes the body of a function, which is a command.
+                at_cmd, stage_blank = kind == "other" and start == i - 1, False
+            elif not stack:
+                at_cmd, stage_blank = True, False  # the end of a case pattern: a command follows
+        elif c in "<>":
+            end_word(i)
+        else:
+            if not word:
+                word_start, word_at_cmd = i, at_cmd
+            word += c
+        i += 1
+    end_word(n)
+
+    out, inner, pos = [], [], 0
+    for start, end, body, begins_stage in spans:
+        out.append(cmd[pos:start])
+        simple = re.sub(r"[\s;]+$", "", body)
+        if begins_stage and simple.strip() and not re.search(r"[;\n|&(){}#\\]", simple):
+            out.append(" " + simple + " ")
+        else:
+            out.append(" __group_%d__ " % len(inner))
+            inner.append(body)
+        pos = end
+    out.append(cmd[pos:])
+    return "".join(out), inner
+
+
 def check(cmd: str) -> None:
-    for seg in segments(join_continuations(cmd)):
+    check_commands(join_continuations(cmd), False, False)
+
+
+def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool) -> None:
+    """Check each command. outer_safe / outer_hashed: these commands sit in a subshell or group whose own output
+    goes to a file or safe sink / to a file or a sink that prints only a hash or a count."""
+    cmd, inner = ungroup(cmd)
+    for seg in segments(cmd):
         pipe = stages(seg)
         for idx, st in enumerate(pipe):
+            fate, hash_fate = output_fate(pipe, idx), output_fate(pipe, idx, HASH_SINK_STAGE)
+            safe = fate == "safe" or (fate == "through" and outer_safe)
+            hashed = hash_fate == "safe" or (hash_fate == "through" and outer_hashed)
+            for g in GROUP.findall(st):
+                if int(g) < len(inner):
+                    check_commands(inner[int(g)], safe, hashed)
             w = words(st)
             if not w:
                 continue
             prog = w[0].rsplit("/", 1)[-1]
-            safe = output_is_safe(pipe, idx)
             # Environment dumps.
             if prog in ("env", "printenv"):
                 operands = [a for a in w[1:] if not a.startswith("-")]
@@ -291,7 +432,7 @@ def check(cmd: str) -> None:
                 if not formats and not safe:
                     deny("`docker inspect` prints the container's environment, secrets included. "
                          "Use `--format` with the exact fields you need.")
-                if any(inspect_format_leaks(f) for f in formats) and not output_is_safe(pipe, idx, HASH_SINK_STAGE):
+                if any(inspect_format_leaks(f) for f in formats) and not hashed:
                     deny("This `docker inspect --format` can print the container's environment (or all of it), "
                          "secrets included, and a filter on names does not hide every one. Ask for the exact "
                          "non-environment fields you need, hash or count the output, or redirect it to a file.")

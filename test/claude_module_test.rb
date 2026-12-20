@@ -201,6 +201,35 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_nil secret_decision(%(sed -e 's/^A=.*/A=b/' "$S/.env" > "$D/.env"))
   end
 
+  def test_secret_hook_reads_commands_inside_subshells_and_groups
+    # The brackets hide nothing: the command inside is read like any other.
+    ["(env)", "( printenv )", "{ env; }", "(cd dir && env)", "( (env) )", "{ { env; }; }", "(cat .env)",
+     "(docker inspect web)", "(docker compose config)", "cd dir && (ls; env)", "if (env); then echo yes; fi",
+     "! (env)", "true & (env)", "(env\n)", "{ env\n}", "( # a note )\n env )", "f() { env; }; f",
+     "case $x in a) (env);; esac"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # A bracket does not cling to a redirect target or hide a terminal device.
+    assert_equal "deny", secret_decision("(env > /dev/stdout)")
+    assert_equal "deny", secret_decision("env > /dev/stdout")
+    assert_equal "deny", secret_decision("(env | tee /dev/tty) > out.txt")
+    # Where the group's output goes decides for the commands inside it.
+    ["(env | wc -l)", "(env) | wc -l", "env | (wc -l)", "(env) > out.txt", "(env)>out.txt",
+     "{ env; cat .env; } > out.txt", "{ env; cat .env; } | sha256sum", "( cat .env ) > /tmp/out",
+     "(env > out.txt) | cat", "(env) 2>&1 | wc -l", "(grep -E '^(APP_ENV)=' .env)",
+     "(docker inspect -f '{{.Config.Env}}' web) | sha256sum"].each do |command|
+      assert_nil secret_decision(command), command
+    end
+    assert_equal "deny", secret_decision("env | (cat)")
+    assert_equal "deny", secret_decision("env | { cat; tee /dev/tty; } > out.txt")
+    assert_equal "deny", secret_decision("(docker inspect -f '{{.Config.Env}}' web) | cut -d= -f1")
+    # Brackets that are not grouping are left alone: escaped, quoted, arrays, substitutions, find's {}.
+    ["echo \\(env\\)", "echo '(env)'", "docker inspect web\\) > out.txt", "names=(a b); echo ${names[0]}",
+     "echo $(date)", "find . -name '*.rb' -exec wc -l {} \\;", "(ls)", "{ ls; }"].each do |command|
+      assert_nil secret_decision(command), command
+    end
+  end
+
   private
 
   def run_secret_hook(command)

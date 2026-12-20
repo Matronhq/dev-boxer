@@ -81,13 +81,15 @@ def deny(reason: str) -> None:
 
 def split_unquoted(text: str, seps):
     """Split text on any of seps (longest first) outside single or double quotes; an escaped character is
-    never a quote or a separator."""
+    never a quote or a separator. A lone & is the background operator only where a command can end: not as
+    part of >&, <&, &> or |&, and not inside the brackets of a substitution, an expansion or arithmetic."""
     out, buf, q, i = [], "", None, 0
     seps = sorted(seps, key=len, reverse=True)
-    redirect = False  # the last character read was an unquoted, unescaped >
+    prev = ""  # the last character read, if it was unquoted and unescaped
+    depth = 0  # open ( and ${ brackets
     while i < len(text):
         c = text[i]
-        after_redirect, redirect = redirect, c == ">" and not q
+        before, prev = prev, ""
         if c == "\\" and q != "'":
             buf += text[i:i + 2]
             i += 2
@@ -100,16 +102,21 @@ def split_unquoted(text: str, seps):
             q = c
             buf += c
         else:
+            prev = c
             sep = next((x for x in seps if text.startswith(x, i)), None)
-            if sep == "|" and after_redirect:
+            if sep == "|" and before == ">":
                 sep = None  # >| is a redirect, not a pipe
-            if sep == "&" and (after_redirect or buf.endswith(("<", "|")) or text[i + 1:i + 2] == ">"):
-                sep = None  # >&, <&, &> and |& are not the background operator
+            if sep == "&" and (depth or before in ("<", ">", "|") or text[i + 1:i + 2] == ">"):
+                sep = None
             if sep:
                 out.append(buf)
                 buf = ""
                 i += len(sep)
                 continue
+            if c == "(" or (c == "{" and before == "$"):
+                depth += 1
+            elif c in ")}" and depth:
+                depth -= 1
             buf += c
         i += 1
     out.append(buf)
@@ -165,9 +172,9 @@ def words(stage: str):
         return None
     # Redirections are not arguments: neither the operator nor, when it stands alone (`> file`), its target. An
     # operator is one only where it was written unquoted, so each word is judged by its masked spelling.
-    shape = masked(stage).split()
+    shape = [m for m in re.split(r"[ \t\r\n]+", masked(stage)) if m]  # the characters shlex splits on
     if len(shape) != len(w):
-        shape = w
+        shape = ["Q"] * len(w)  # cannot line the words up: take none of them for a redirect, so none is dropped
     kept, skip = [], False
     for a, m in zip(w, shape):
         if skip:
@@ -254,13 +261,13 @@ def stdout_redirect(stage: str):
             continue
         elif c == ">" and stage[i - 1:i] != "<" or (c == ">" and i == 0):
             j = i
-            while j > 0 and stage[j - 1].isdigit():
+            while j > 0 and stage[j - 1] in "0123456789":
                 j -= 1
             fd = stage[j:i] if j == 0 or stage[j - 1] in " \t" else ""
             i += 1
             if stage[i:i + 1] in (">", "|"):
                 i += 1
-            if fd == "" or (len(fd) < 6 and int(fd) == 1):
+            if fd == "" or fd.lstrip("0") == "1":  # 01> is 1>, however many zeros
                 rest = stage[i:].lstrip()
                 if rest.startswith("&"):
                     target = re.match(r"&\s*([^\s&|;<>]*)", rest).group(1)

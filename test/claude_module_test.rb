@@ -291,6 +291,14 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision("env & wait")
     assert_nil secret_decision("cat .env > out.txt 2>&1 & wait")
     assert_nil secret_decision("env |& wc -l")
+    assert_equal "deny", secret_decision("echo \\<& env")
+    assert_equal "deny", secret_decision("echo \\|& env")
+    # An & inside arithmetic, an expansion or a substitution does not end the command.
+    assert_equal "deny", secret_decision("cat $((1 & 1)) .env")
+    assert_equal "deny", secret_decision("cat ${x:-a & b} .env")
+    assert_equal "deny", secret_decision("cat .env > out.txt 000001> /dev/tty")
+    assert_equal "deny", secret_decision("cat .env > out.txt \u00b2> /dev/tty; env")
+    assert_equal "deny", secret_decision("printenv '>'\fx API_KEY")
     # Odd inputs are refused or read, never waved through.
     assert_equal "deny", secret_decision("echo $'a\\c\\'b'; env")
     assert_equal "deny", secret_decision("echo __group_#{'9' * 4301}__; env")

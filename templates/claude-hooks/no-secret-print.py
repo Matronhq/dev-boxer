@@ -386,7 +386,8 @@ def ansi_c_escape(cmd: str, i: int):
         if m:
             try:
                 # An octal escape keeps only its low eight bits, so \400 is a NUL too.
-                return chr(int(m.group(1), base) & (0xff if base == 8 else 0x10ffff)), 1 + m.end()
+                value = int(m.group(1), base)
+                return chr(value & 0xff if base == 8 else value), 1 + m.end()
             except (ValueError, OverflowError):
                 break
     if rest[:1] == "c":

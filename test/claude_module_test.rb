@@ -319,6 +319,8 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     # A NUL ends the value of a $'...' string.
     assert_equal "deny", secret_decision("$'env\\0x' -0")
     assert_equal "deny", secret_decision("$'cat\\x00rest' .env")
+    assert_equal "deny", secret_decision("cat $'\\U00010000.env'")
+    assert_equal "deny", secret_decision("cat $'x\\U0001F600'/.env")
     ["$'env\\c@x' -0", "$'env\\c x' -0", "$'env\\400x' -0", "$'env\\u0000x' -0"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end

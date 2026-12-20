@@ -276,6 +276,27 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision("cat ${x:- #} \\\n.env")
     assert_equal "deny", secret_decision("cat ${x:- #} .env")
     assert_equal "deny", secret_decision("echo $(date)#\\'; env")
+    # A quoted word that looks like a redirect is an argument, and the name after it is still read.
+    [%(printenv '<<<' SECRET_TOKEN PATH), %(printenv '>' API_KEY), %(printenv ">|" API_KEY),
+     %(printenv '&>' API_KEY)].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # More spellings of a terminal, of stdout, and of an input redirect.
+    ["env > //dev/tty", "env | tee //dev/stdout > out.txt", "cat .env > out.txt 01> /dev/tty", %(<".env" cat),
+     "<.env cat"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # A redirect belongs to its own command, not to one sent to the background before it.
+    assert_equal "deny", secret_decision("cat .env & echo done 1> out.txt")
+    assert_equal "deny", secret_decision("env & wait")
+    assert_nil secret_decision("cat .env > out.txt 2>&1 & wait")
+    assert_nil secret_decision("env |& wc -l")
+    # Odd inputs are refused or read, never waved through.
+    assert_equal "deny", secret_decision("echo $'a\\c\\'b'; env")
+    assert_equal "deny", secret_decision("echo __group_#{'9' * 4301}__; env")
+    assert_equal "deny", secret_decision("docker inspect --format '' web")
+    assert_equal "deny", secret_decision("docker inspect --format='' web")
+    assert_equal "deny", secret_decision("docker inspect -f '' web")
     # Commands that print a whole object need a hash or a count: `cut -d= -f1` passes lines without an "=".
     assert_equal "deny", secret_decision("docker inspect web | cut -d= -f1")
     assert_equal "deny", secret_decision("docker compose config | cut -d= -f1")

@@ -103,6 +103,8 @@ def split_unquoted(text: str, seps):
             sep = next((x for x in seps if text.startswith(x, i)), None)
             if sep == "|" and after_redirect:
                 sep = None  # >| is a redirect, not a pipe
+            if sep == "&" and (after_redirect or buf.endswith(("<", "|")) or text[i + 1:i + 2] == ">"):
+                sep = None  # >&, <&, &> and |& are not the background operator
             if sep:
                 out.append(buf)
                 buf = ""
@@ -115,18 +117,42 @@ def split_unquoted(text: str, seps):
 
 
 def segments(cmd: str):
-    """Commands joined by ; && || or newlines; each keeps its pipeline."""
-    return [s for s in split_unquoted(cmd, [";", "\n", "&&", "||"]) if s]
+    """Commands joined by ; && || & or newlines; each keeps its pipeline."""
+    return [s for s in split_unquoted(cmd, [";", "\n", "&&", "||", "&"]) if s]
 
 
 def stages(pipeline: str):
-    return split_unquoted(pipeline, ["|"])
+    # `|&` pipes stderr too; the & belongs to the pipe, not to the next stage.
+    return [re.sub(r"^&\s*", "", st) for st in split_unquoted(pipeline, ["|"])]
 
 
 def unquoted(stage: str) -> str:
     """The stage with every quoted span blanked, so quoted text never reads as shell syntax."""
     return re.sub(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"", lambda m: m.group(0) if m.group(0)[0] == "\\" else "''",
                   stage, flags=re.S)
+
+
+def masked(stage: str) -> str:
+    """The stage with every quoted or escaped character replaced by a letter, so that what is left of the shell's
+    own syntax (spaces, redirect operators) is exactly what was written unquoted. Splits into the same words as
+    the stage itself."""
+    out, q, i = [], None, 0
+    while i < len(stage):
+        c = stage[i]
+        if c == "\\" and q != "'":
+            out.append("QQ")
+            i += 2
+            continue
+        if q:
+            q = None if c == q else q
+            out.append("Q")
+        elif c in "'\"":
+            q = c
+            out.append("Q")
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def words(stage: str):
@@ -137,14 +163,18 @@ def words(stage: str):
         w = shlex.split(stage, comments=False)
     except ValueError:
         return None
-    # Redirections are not arguments: neither the operator nor, when it stands alone (`> file`), its target.
+    # Redirections are not arguments: neither the operator nor, when it stands alone (`> file`), its target. An
+    # operator is one only where it was written unquoted, so each word is judged by its masked spelling.
+    shape = masked(stage).split()
+    if len(shape) != len(w):
+        shape = w
     kept, skip = [], False
-    for a in w:
+    for a, m in zip(w, shape):
         if skip:
             skip = False
-        elif re.fullmatch(r"(?:\d*|&)(?:>>?|<<?<?|<>)[&|]?", a):
+        elif re.fullmatch(r"(?:\d*|&)(?:>>?|<<?<?|<>)[&|]?", m):
             skip = True
-        elif not re.match(r"^(?:\d*|&)[<>]", a):
+        elif not re.match(r"^(?:\d*|&)[<>]", m):
             kept.append(a)
     w = kept
     while w:
@@ -173,7 +203,7 @@ def is_terminal(path: str) -> bool:
     """The path names a device or a file descriptor, not a file that keeps output out of the transcript. Anything
     under /dev except /dev/null and /dev/shm, and any /proc/.../fd/N, however the path is spelled."""
     path = posixpath.normpath(path) if path.startswith("/") else path
-    return bool(re.match(r"^/dev/(?!null$|shm/)|^/proc/.*/fd(?:/|$)", path))
+    return bool(re.match(r"^/+dev/(?!null$|shm/)|^/+proc/.*/fd(?:/|$)", path))
 
 
 def skip_balanced(text: str, i: int) -> int:
@@ -230,7 +260,7 @@ def stdout_redirect(stage: str):
             i += 1
             if stage[i:i + 1] in (">", "|"):
                 i += 1
-            if fd in ("", "1"):
+            if fd == "" or (len(fd) < 6 and int(fd) == 1):
                 rest = stage[i:].lstrip()
                 if rest.startswith("&"):
                     target = re.match(r"&\s*([^\s&|;<>]*)", rest).group(1)
@@ -286,7 +316,7 @@ def inspect_format_leaks(f: str) -> bool:
     `{{json .}}`. Quoted text is not skipped, because outside an action quotes are literal text. A `with` or `if`
     on .Config only sets the context; whatever it then prints is checked by the same rules.
     """
-    if f.strip() == "json" or "$" in f or "`" in f:
+    if f == "" or f.strip() == "json" or "$" in f or "`" in f:  # an empty format prints the whole object
         return True
     if re.search(r"\.Env\b", f):
         return True
@@ -343,8 +373,10 @@ def ansi_c_escape(cmd: str, i: int):
                 return chr(int(m.group(1), base)), 1 + m.end()
             except (ValueError, OverflowError):
                 break
-    if rest[:1] == "c" and len(rest) > 1:
-        return chr(ord(rest[1]) & 0x1f), 3
+    if rest[:1] == "c":
+        # A control character, made from what follows. Where the string ends is decided before that, pair by
+        # pair, so only these two characters are taken here and what follows is read in its own right.
+        return "", 2
     if rest[:1] in ANSI_C:
         return ANSI_C[rest[0]], 2
     return cmd[i:i + 2], 2  # not an escape: the shell keeps both characters
@@ -425,7 +457,7 @@ def join_continuations(cmd: str, comments: str = "drop") -> str:
 
 
 # What stands in the outer command for a subshell or group that ungroup() took out.
-GROUP = re.compile(r"__group_(\d+)__")
+GROUP = re.compile(r"__group_(\d{1,6})__")
 # Words after which the shell reads a new command.
 COMMAND_WORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "time"}
 
@@ -498,8 +530,7 @@ def ungroup(cmd: str):
             end_word(i)
             if not (c == "&" and (cmd[i - 1:i] == ">" or cmd[i + 1:i + 2] == ">")):
                 at_cmd = True
-                # A lone & does not end a stage as stages are read here, so a group after it is not put back bare.
-                stage_blank = c != "&" or cmd[i - 1:i] == "&" or cmd[i + 1:i + 2] == "&"
+                stage_blank = True
         elif c == "(":
             substitution = dollar == i - 1 or (cmd[i - 1:i] in ("<", ">", "=") and i > 0)
             end_word(i)
@@ -606,7 +637,7 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
                 continue
             # Every word of the stage after quote removal, redirect targets included: `cat < ".env"` reads it too.
             try:
-                every = shlex.split(re.sub(r"\\+\s*$", "", st))[1:]
+                every = [re.sub(r"^(?:\d*|&)[<>]+[&|]?", "", t) for t in shlex.split(re.sub(r"\\+\s*$", "", st))]
             except ValueError:
                 every = w[1:]
             files = [f for f in SECRET_FILE.findall(unquoted(st) + " " + " ".join(every)) if not SAFE_FILE.search(f)]

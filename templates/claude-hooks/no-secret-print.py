@@ -164,7 +164,7 @@ def words(stage: str):
     return w
 
 
-TERMINAL = re.compile(r"^/dev/(?:stdout|stderr|tty|console|fd/|pts/)|^/proc/(?:self|\d+)/fd/")
+TERMINAL = re.compile(r"^/dev/(?:stdout|stderr|tty|console|fd/|pts/)|^/proc/(?:self|\d+|\$\$|\$\{?\w+\}?)/fd/")
 
 
 def skip_balanced(text: str, i: int) -> int:
@@ -249,7 +249,7 @@ def output_fate(pipe, idx: int, sink=None) -> str:
         # tee copies what it reads to every file it names; a terminal device or file descriptor puts that copy in
         # the transcript whatever happens to tee's own stdout.
         if w and w[0].rsplit("/", 1)[-1] == "tee":
-            if any(re.match(r"^/dev/(?!null$)|^/proc/self/fd/", a) for a in w[1:] if not a.startswith("-")):
+            if any(re.match(r"^/dev/(?!null$)", a) or TERMINAL.match(a) for a in w[1:] if not a.startswith("-")):
                 return "leak"
         # A process substitution hands the output to another command, which may print it; so may a subshell or a
         # group later in the pipeline, whose commands are not followed here.
@@ -318,6 +318,29 @@ def exact_key_grep(w) -> bool:
     return not any(SECRETISH.search(k) for k in m.group(1).split("|"))
 
 
+BACKSLASH = chr(92)
+ANSI_C = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v",
+          BACKSLASH: BACKSLASH, "'": "'", '"': '"', "?": "?"}
+
+
+def ansi_c_escape(cmd: str, i: int):
+    """The character a backslash escape at cmd[i] stands for inside $'...', and how many characters it takes."""
+    rest = cmd[i + 1:]
+    for pattern, base in ((r"x([0-9a-fA-F]{1,2})", 16), (r"u([0-9a-fA-F]{1,4})", 16), (r"U([0-9a-fA-F]{1,8})", 16),
+                          (r"([0-7]{1,3})", 8)):
+        m = re.match(pattern, rest)
+        if m:
+            try:
+                return chr(int(m.group(1), base)), 1 + m.end()
+            except (ValueError, OverflowError):
+                break
+    if rest[:1] == "c" and len(rest) > 1:
+        return chr(ord(rest[1]) & 0x1f), 3
+    if rest[:1] in ANSI_C:
+        return ANSI_C[rest[0]], 2
+    return cmd[i:i + 2], 2  # not an escape: the shell keeps both characters
+
+
 def join_continuations(cmd: str, keep_comments: bool = False) -> str:
     """The command with its line continuations joined, as the shell joins them before it reads the words, and
     with its comments taken out, so nothing written in a comment is read as part of a command. Telling a comment
@@ -346,8 +369,12 @@ def join_continuations(cmd: str, keep_comments: bool = False) -> str:
             single = c != "'"
         elif c == "\\":
             if ansi:
-                # Written as an ordinary single-quoted string, an escaped quote closes it, stands escaped, reopens.
-                out.append("'\\''" if cmd[i + 1:i + 2] == "'" else cmd[i:i + 2])
+                # Decoded as the shell decodes it, into an ordinary single-quoted string, where a quote closes the
+                # string, stands escaped, and reopens it.
+                text, used = ansi_c_escape(cmd, i)
+                out.append(text.replace("'", "'" + BACKSLASH + "''"))
+                i += used
+                continue
             elif cmd[i + 1:i + 2] != "\n":
                 out.append(cmd[i:i + 2])
                 word_ended = dollar = False  # an escaped character is part of a word, whatever it is
@@ -506,15 +533,20 @@ def ungroup(cmd: str):
     return "".join(out), inner
 
 
+MAX_DEPTH = 40  # groups inside groups; far below the interpreter's own recursion limit
+
+
 def check(cmd: str) -> None:
     # Read once without its comments and once with them: a # misread either way then hides nothing.
     for text in dict.fromkeys((join_continuations(cmd), join_continuations(cmd, keep_comments=True))):
         check_commands(text, False, False)
 
 
-def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool) -> None:
+def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 0) -> None:
     """Check each command. outer_safe / outer_hashed: these commands sit in a subshell or group whose own output
     goes to a file or safe sink / to a file or a sink that prints only a hash or a count."""
+    if depth > MAX_DEPTH:
+        deny("This command nests subshells or groups too deeply to be checked for printed secrets. Flatten it.")
     cmd, inner = ungroup(cmd)
     for seg in segments(cmd):
         pipe = stages(seg)
@@ -524,7 +556,7 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool) -> None:
             hashed = hash_fate == "safe" or (hash_fate == "through" and outer_hashed)
             for g in GROUP.findall(st):
                 if int(g) < len(inner):
-                    check_commands(inner[int(g)], safe, hashed)
+                    check_commands(inner[int(g)], safe, hashed, depth + 1)
             w = words(st)
             if not w:
                 continue
@@ -555,7 +587,12 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool) -> None:
             # Secret files read by a printing tool.
             if prog not in READERS:
                 continue
-            files = [f for f in SECRET_FILE.findall(unquoted(st) + " " + " ".join(w[1:])) if not SAFE_FILE.search(f)]
+            # Every word of the stage after quote removal, redirect targets included: `cat < ".env"` reads it too.
+            try:
+                every = shlex.split(re.sub(r"\\+\s*$", "", st))[1:]
+            except ValueError:
+                every = w[1:]
+            files = [f for f in SECRET_FILE.findall(unquoted(st) + " " + " ".join(every)) if not SAFE_FILE.search(f)]
             if not files:
                 continue
             if prog == "sed" and any(a.startswith("-i") or a == "--in-place" for a in w[1:]):

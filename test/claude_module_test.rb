@@ -205,6 +205,7 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
   end
 
   def test_secret_hook_reads_redirect_targets_as_the_shell_does
+    skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
     # A quoted terminal device is still a terminal, and so is a file descriptor; the last redirect wins.
     [%(docker inspect -f '{{.Config.Env}}' web > "/dev/stdout"), %(cat .env > "/dev/stdout"), "cat .env >/dev/fd/1",
      "cat .env > '/dev/tty'", "cat .env > out.txt > /dev/stdout", "cat .env 2>/dev/null",
@@ -237,6 +238,14 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_nil secret_decision("ls # list the files")
     assert_nil secret_decision("cat .env > out.txt # a note")
     assert_nil secret_decision("cat .env > out.txt $(echo a > /dev/tty)")
+    # A secret file named as a quoted input redirect is still read.
+    assert_equal "deny", secret_decision(%(cat < ".env"))
+    assert_equal "deny", secret_decision(%(grep TOKEN < '.env'))
+    # Escapes in $'...' are decoded before the command is judged.
+    assert_equal "deny", secret_decision("docker inspect -f $'{{.Config.E\\x6ev}}' web")
+    assert_equal "deny", secret_decision("docker inspect -f $'{{ .Con\\x66ig }}' web")
+    assert_equal "deny", secret_decision("cat $'.en\\166'")
+    assert_nil secret_decision("docker inspect -f $'{{.State.Status}}\\n' web")
     # Commands that print a whole object need a hash or a count: `cut -d= -f1` passes lines without an "=".
     assert_equal "deny", secret_decision("docker inspect web | cut -d= -f1")
     assert_equal "deny", secret_decision("docker compose config | cut -d= -f1")
@@ -252,6 +261,7 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
   end
 
   def test_secret_hook_reads_commands_inside_subshells_and_groups
+    skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
     # The brackets hide nothing: the command inside is read like any other.
     ["(env)", "( printenv )", "{ env; }", "(cd dir && env)", "( (env) )", "{ { env; }; }", "(cat .env)",
      "(docker inspect web)", "(docker compose config)", "cd dir && (ls; env)", "if (env); then echo yes; fi",
@@ -282,6 +292,11 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     ["(env > /dev/tty) > out.txt", "(env >&2) | wc -l", "{ cat .env 1>&2; } > out.txt"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
+    # tee to the shell's own descriptors prints, whatever the group around it does.
+    assert_equal "deny", secret_decision("{ true; env | tee /proc/$$/fd/2; } > out.txt")
+    # Nesting too deep to follow is refused, not waved through.
+    assert_equal "deny", secret_decision("{ " * 1100 + "true; " + "}; " * 1100 + "env")
+    assert_equal "deny", secret_decision("( " * 60 + "ls" + " )" * 60)
     # Brackets that are not grouping are left alone: escaped, quoted, arrays, substitutions, find's {}.
     ["echo \\(env\\)", "echo '(env)'", "docker inspect web\\) > out.txt", "names=(a b); echo ${names[0]}",
      "echo $(date)", "find . -name '*.rb' -exec wc -l {} \\;", "(ls)", "{ ls; }"].each do |command|

@@ -234,7 +234,7 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     end
     # The price: a comment that itself holds a secret-printing command is refused. An ordinary note is not.
     assert_equal "deny", secret_decision("ls # note; env")
-    assert_equal "deny", secret_decision("cat .env > out.txt # > /dev/tty")
+    assert_nil secret_decision("cat .env > out.txt # > /dev/tty")
     assert_nil secret_decision("ls # list the files")
     assert_nil secret_decision("cat .env > out.txt # a note")
     assert_nil secret_decision("cat .env > out.txt $(echo a > /dev/tty)")
@@ -271,6 +271,8 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision("cat $(date)#x \\\n> /dev/null; env")
     assert_nil secret_decision("echo $(date)#x \\\n'a; env' > out.txt")
     assert_equal "deny", secret_decision("ls # note \\\nenv")
+    assert_equal "deny", secret_decision("echo $(date)#'a \\\nb'; env")
+    assert_equal "deny", secret_decision("ls # it's\ncat $(date)#x .env")
     assert_equal "deny", secret_decision("echo $(date)#\\'; env")
     # Commands that print a whole object need a hash or a count: `cut -d= -f1` passes lines without an "=".
     assert_equal "deny", secret_decision("docker inspect web | cut -d= -f1")

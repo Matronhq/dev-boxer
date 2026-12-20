@@ -170,6 +170,23 @@ KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "cop
 REPEATS = re.compile(r"\b(?:while|until|for|select|function)\b|\(\s*\)")
 
 
+def pattern_end(spelt: str) -> int:
+    """Where the `)` that ends a case pattern stands in this word, by its masked spelling, or -1. The `)` of a
+    substitution or of any bracket opened in the same word, `x=$(date)`, is not one."""
+    depth, at = 0, -1
+    for i, c in enumerate(spelt):
+        if c == "(" and i == 0:
+            continue  # the optional bracket that opens a pattern, `(a) command`
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            if depth:
+                depth -= 1
+            else:
+                at = i
+    return at
+
+
 def words(stage: str):
     """The command words after any wrappers (sudo, env, nice ...) and VAR=value assignments."""
     # Backslashes left at the end of a stage (the end of a comment, say) escape nothing, and would stop it being read.
@@ -200,13 +217,13 @@ def words(stage: str):
     while w:
         if w[0] in KEYWORDS:
             w, spelt = w[1:], spelt[1:]
-        elif ")" in spelt[0]:
-            tail = spelt[0].rsplit(")", 1)[1]
+        elif pattern_end(spelt[0]) >= 0:
+            tail = spelt[0][pattern_end(spelt[0]) + 1:]
             if not tail:
                 w, spelt = w[1:], spelt[1:]
             else:
                 # The command written straight after the pattern; quoted, its end is the best that can be told.
-                text = w[0][-len(tail):] if "Q" not in tail else w[0].rsplit(")", 1)[1] or w[0]
+                text = w[0][-len(tail):] if "Q" not in tail else w[0].rsplit(")", 1)[-1] or w[0]
                 w, spelt = [text] + w[1:], ["Q"] + spelt[1:]
         elif GROUP.fullmatch(w[0]) and w[1:2] and w[1] in KEYWORDS:
             # A group as the condition, `if (true) then env`: the command is what follows the keyword.
@@ -214,7 +231,7 @@ def words(stage: str):
         elif w[0] == "case" and "in" in w[1:]:
             at = w.index("in") + 1
             w, spelt = w[at:], spelt[at:]
-            while w and ")" not in spelt[0]:
+            while w and pattern_end(spelt[0]) < 0:
                 w, spelt = w[1:], spelt[1:]
         else:
             break
@@ -544,7 +561,8 @@ def ungroup(cmd: str):
     word, word_start, word_at_cmd = "", 0, True
     target = False  # the next word is the target of a redirect, which changes nothing about what follows it
     before = ""  # the word before the one being read
-    coproc = False  # the word before was `coproc`, written as the command
+    lead = ""  # the word before, when it was a keyword, `function` or `coproc` written as the command
+    shut = False  # a `}` has just closed a group
     dollar = -2  # where the last unescaped $ stood
     i, n = 0, len(cmd)
 
@@ -553,7 +571,7 @@ def ungroup(cmd: str):
             spans.append((start, end, cmd[start + 1:end - 1], begins_stage))
 
     def end_word(pos):
-        nonlocal word, at_cmd, stage_blank, target, before, coproc
+        nonlocal word, at_cmd, stage_blank, target, before, lead, shut
         if not word:
             return
         if target:
@@ -565,15 +583,16 @@ def ungroup(cmd: str):
         elif word == "}" and word_at_cmd and stack and stack[-1][0] == "{":
             close(*stack.pop(), pos)
             at_cmd = stage_blank = False
+            shut = True
         else:
-            # A command follows a keyword, `time -p`, and the name in `function name`.
-            # So does `coproc`, with or without a name before a group.
-            # Only where coproc is itself the command: as an argument it is a plain word.
-            leads = word == "coproc" and word_at_cmd
-            at_cmd = (word in COMMAND_WORDS or (word == "-p" and before == "time") or before == "function"
-                      or leads or coproc)
-            coproc = leads
-            stage_blank = False
+            # A command follows a keyword, `time -p`, the name in `function name`, and `coproc` with or without
+            # a name. Only where these are themselves written as the command, or straight after a group that
+            # was a condition (`if { true; } then`): as arguments they are plain words, `cat if { .env; }`.
+            keyword = word in COMMAND_WORDS and (word_at_cmd or shut)
+            at_cmd = (keyword or (word == "-p" and lead == "time") or lead in ("function", "coproc")
+                      or (word == "coproc" and word_at_cmd))
+            lead = word if keyword or (word in ("function", "coproc") and word_at_cmd) else ""
+            stage_blank = shut = False
         before, word = word, ""
 
     while i < n:
@@ -669,13 +688,15 @@ def exec_redirects(stage: str) -> bool:
     the commands that follow (in a pipeline stage, in a function that is defined but not called)."""
     try:
         args = shlex.split(re.sub(r"\\+\s*$", "", stage))
-        quoted = "eval" in [b.rsplit("/", 1)[-1] for a in args for b in re.split(r"[<>&;()]", a)]
-        # Under eval the spaces inside a quoted argument separate words too; elsewhere they are part of one.
-        parts = [b for a in args for b in re.split(r"[<>&;()\s]" if quoted else r"[<>&;()]", a)]
-        named = "exec" in [b.rsplit("/", 1)[-1] for b in parts]
+        quoted = bool({"eval", "trap"} & {b.rsplit("/", 1)[-1] for a in args for b in re.split(r"[<>&;()]", a)})
+        # eval and trap read a quoted argument as commands, so there its spaces separate words too; elsewhere
+        # they are part of one word.
+        # and may be quoted again inside it, so any exec in the text counts.
+        parts = [b for a in args for b in re.split(r"[<>&;()]", a)]
+        named = "exec" in re.sub(r"['\"\\]", "", stage) if quoted else "exec" in [b.rsplit("/", 1)[-1] for b in parts]
     except ValueError:
-        named, quoted = "exec" in stage, "eval" in stage
-    # eval runs its arguments in this shell, so there a quoted redirect is a redirect all the same.
+        named, quoted = "exec" in stage, "eval" in stage or "trap" in stage
+    # eval and trap run their arguments in this shell, so there a quoted redirect is a redirect all the same.
     return named and bool(re.search(r"[<>]", stage if quoted else masked(stage)))
 
 

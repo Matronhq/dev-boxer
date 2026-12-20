@@ -339,7 +339,11 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "case $x in a\\)b) env;; esac", "cat coproc { .env; }", "cat coproc x { .env; }",
      "case x in x)! env;; esac", "case x in x)if env; then :; fi;; esac", "if (true) then env; fi",
      "while { true; } do cat .env; done", "{ if { exec >&2; } then env; fi; } > out.txt",
-     "{ eval 'exec >&2'; env; } > out.txt", "{ eval e'xec' '>&2'; env; } > out.txt"].each do |command|
+     "{ eval 'exec >&2'; env; } > out.txt", "{ eval e'xec' '>&2'; env; } > out.txt",
+     "{ eval \"'exec' >&2\"; env; } > out.txt", "x=$(true)foo env", "x=$(true)foo cat .env",
+     "cat if coproc { .env if }", "cat if { .env; }", "cat function x { .env; }", "cat time -p { .env; }",
+     "if { true; } then { env; } fi", "case $x in (a) env;; esac",
+     "{ trap 'exec >&2' DEBUG; env; } > out.txt", "{ trap 'eval \"exec >&2\"' DEBUG; : ; cat .env; } > out.txt"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
     ["echo do env", "if true; then env > out.txt; fi", "while read -r line; do echo \"$line\"; done < list.txt",

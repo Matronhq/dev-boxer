@@ -120,8 +120,6 @@ def words(stage: str):
     """The command words after any wrappers (sudo, env, nice ...) and VAR=value assignments."""
     # Backslashes left at the end of a stage (the end of a comment, say) escape nothing, and would stop it being read.
     stage = re.sub(r"\\+\s*$", "", stage)
-    # A command in a subshell or a group, `(env)` or `{ env; }`, is still that command.
-    stage = re.sub(r"^\s*(?:\(\s*|\{\s+)+|(?:\s*\)|\s+\})+\s*$", "", stage)
     try:
         w = shlex.split(stage, comments=False)
     except ValueError:
@@ -238,6 +236,7 @@ def join_continuations(cmd: str) -> str:
     """
     out, i, n = [], 0, len(cmd)
     single = double = comment = False
+    word_ended = True  # the last character read ends a word, so a # here starts a comment
     while i < n:
         c = cmd[i]
         if comment:
@@ -247,6 +246,7 @@ def join_continuations(cmd: str) -> str:
         elif c == "\\":
             if cmd[i + 1:i + 2] != "\n":
                 out.append(cmd[i:i + 2])
+                word_ended = False  # an escaped character is part of a word, whatever it is
             i += 2
             continue
         elif double:
@@ -255,8 +255,9 @@ def join_continuations(cmd: str) -> str:
             single = True
         elif c == '"':
             double = True
-        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;|&()<>"):
+        elif c == "#" and word_ended:
             comment = True
+        word_ended = not (single or double) and c in " \t\n;|&()<>"
         out.append(c)
         i += 1
     return "".join(out)

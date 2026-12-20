@@ -377,6 +377,9 @@ def join_continuations(cmd: str, comments: str = "drop") -> str:
         c = cmd[i]
         if comment:
             comment = c != "\n"
+            if comment and comments == "keep" and c == BACKSLASH and cmd[i + 1:i + 2] == "\n":
+                i += 2  # if this is not a comment after all, the line goes on: read it that way
+                continue
             if comment and c in "'\"`" + BACKSLASH:
                 i += 1  # in a comment these mean nothing; left in, they could swallow what follows
                 continue

@@ -334,7 +334,8 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "if true; then if true; then env; fi; fi", "while true; do ! env; done",
      "case $x in a)env;; esac", "case $x in a) ls;; b)cat .env;; esac", "case $x in a|b)env;; esac",
      "coproc { env > /dev/tty; }", "coproc worker { env > /dev/tty; }", "coproc (env > /dev/tty)",
-     "coproc worker { cat .env >&2; }"].each do |command|
+     "coproc worker { cat .env >&2; }", "case $x in \"a)b\" ) env;; esac", "case $x in 'a)'b ) cat .env;; esac",
+     "case $x in a\\)b) env;; esac", "cat coproc { .env; }", "cat coproc x { .env; }"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
     ["echo do env", "if true; then env > out.txt; fi", "while read -r line; do echo \"$line\"; done < list.txt",

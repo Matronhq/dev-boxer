@@ -181,9 +181,10 @@ def words(stage: str):
     # Redirections are not arguments: neither the operator nor, when it stands alone (`> file`), its target. An
     # operator is one only where it was written unquoted, so each word is judged by its masked spelling.
     shape = [m for m in re.split(r"[ \t\r\n]+", masked(stage)) if m]  # the characters shlex splits on
-    if len(shape) != len(w):
+    lined_up = len(shape) == len(w)
+    if not lined_up:
         shape = ["Q"] * len(w)  # cannot line the words up: take none of them for a redirect, so none is dropped
-    kept, skip = [], False
+    kept, spelt, skip = [], [], False
     for a, m in zip(w, shape):
         if skip:
             skip = False
@@ -191,24 +192,31 @@ def words(stage: str):
             skip = True
         elif not re.match(r"^(?:\d*|&)[<>]", m):
             kept.append(a)
+            spelt.append(m if lined_up else a)
     w = kept
+    # A keyword that opens or continues a compound command is followed by a command: `do env`, `then env`,
+    # `! env`. So is a case pattern, `a) env` or `a)env`. Only a `)` written unquoted ends a pattern, which the
+    # masked spelling tells; where the words could not be lined up with it, every `)` counts.
     while w:
-        # A keyword that opens or continues a compound command is followed by a command: `do env`, `then env`,
-        # `! env`. So is a case pattern, `a) env`. Quoted, these are ordinary command names, and taking them for
-        # keywords only refuses more.
         if w[0] in KEYWORDS:
-            w = w[1:]
-            continue
-        if ")" in w[0]:
-            # The end of a case pattern; the command may be written straight after it, `a)env`.
-            tail = w[0].rsplit(")", 1)[1]
-            w = ([tail] if tail else []) + w[1:]
-            continue
-        if w[0] == "case" and "in" in w[1:]:
-            w = w[w.index("in") + 1:]
-            while w and ")" not in w[0]:
-                w = w[1:]
-            continue
+            w, spelt = w[1:], spelt[1:]
+        elif ")" in spelt[0]:
+            tail = spelt[0].rsplit(")", 1)[1]
+            if not tail:
+                w, spelt = w[1:], spelt[1:]
+            else:
+                # The command written straight after the pattern; quoted, its end is the best that can be told.
+                text = w[0][-len(tail):] if "Q" not in tail else w[0].rsplit(")", 1)[1] or w[0]
+                w, spelt = [text] + w[1:], ["Q"] + spelt[1:]
+                break
+        elif w[0] == "case" and "in" in w[1:]:
+            at = w.index("in") + 1
+            w, spelt = w[at:], spelt[at:]
+            while w and ")" not in spelt[0]:
+                w, spelt = w[1:], spelt[1:]
+        else:
+            break
+    while w:
         head = w[0].rsplit("/", 1)[-1]
         if NAME.match(w[0]):
             w = w[1:]
@@ -534,6 +542,7 @@ def ungroup(cmd: str):
     word, word_start, word_at_cmd = "", 0, True
     target = False  # the next word is the target of a redirect, which changes nothing about what follows it
     before = ""  # the word before the one being read
+    coproc = False  # the word before was `coproc`, written as the command
     dollar = -2  # where the last unescaped $ stood
     i, n = 0, len(cmd)
 
@@ -542,7 +551,7 @@ def ungroup(cmd: str):
             spans.append((start, end, cmd[start + 1:end - 1], begins_stage))
 
     def end_word(pos):
-        nonlocal word, at_cmd, stage_blank, target, before
+        nonlocal word, at_cmd, stage_blank, target, before, coproc
         if not word:
             return
         if target:
@@ -557,8 +566,11 @@ def ungroup(cmd: str):
         else:
             # A command follows a keyword, `time -p`, and the name in `function name`.
             # So does `coproc`, with or without a name before a group.
+            # Only where coproc is itself the command: as an argument it is a plain word.
+            leads = word == "coproc" and word_at_cmd
             at_cmd = (word in COMMAND_WORDS or (word == "-p" and before == "time") or before == "function"
-                      or word == "coproc" or before == "coproc")
+                      or leads or coproc)
+            coproc = leads
             stage_blank = False
         before, word = word, ""
 

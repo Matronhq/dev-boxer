@@ -326,6 +326,7 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
       assert_equal "deny", secret_decision(command), command
     end
     assert_nil secret_decision("{ env; exec >&2; } > out.txt")
+    assert_nil secret_decision("{ echo 'do not exec this' > note.txt; env; } > out.txt")
     assert_nil secret_decision("{ while true; do (exec >&2); env; done; } > out.txt")
     # The command after a shell keyword or a case pattern is read as a command.
     ["while true; do env; done", "if true; then env; fi", "! env", "for i in 1; do cat .env; done", "if env; then :; fi",

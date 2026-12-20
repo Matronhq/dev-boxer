@@ -312,6 +312,13 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     end
     # A `{ }` group inside runs in the same shell, so its exec counts for what follows; a subshell's does not.
     assert_equal "deny", secret_decision("{ { exec >&2; }; env; } > out.txt")
+    # Two groups in one stage: the first re-points stdout for the second.
+    assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; true; } fi; } > out.txt")
+    assert_nil secret_decision("{ if ( exec >&2; ) then { env; true; } fi; } > out.txt")
+    # An escaped < is an argument, so the > after it is the redirect that wins.
+    assert_equal "deny", secret_decision("cat .env >x \\<>/dev/tty")
+    assert_nil secret_decision("cat .env >x <>/dev/tty")
+    assert_equal "deny", secret_decision("cat .env >x 1<>/dev/tty")
     assert_equal "deny", secret_decision("{ { { exec >&2; }; }; cat .env; } | sha256sum")
     assert_nil secret_decision("{ ( exec >&2 ); env; } > out.txt")
     assert_nil secret_decision("{ env; { exec >&2; }; } > out.txt")

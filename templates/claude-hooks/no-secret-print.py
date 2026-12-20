@@ -264,7 +264,9 @@ def stdout_redirect(stage: str):
             continue
         elif c == ">":
             # `<>` opens for reading and writing; without a number it is stdin, with 1 it is stdout.
-            both = i > 0 and stage[i - 1] == "<"
+            # An escaped `\<` is a plain character, and the `>` after it is an ordinary redirect.
+            slashes = len(stage[:max(i - 1, 0)]) - len(stage[:max(i - 1, 0)].rstrip("\\"))
+            both = i > 0 and stage[i - 1] == "<" and slashes % 2 == 0
             j = end = i - 1 if both else i
             while j > 0 and stage[j - 1] in "0123456789":
                 j -= 1
@@ -666,8 +668,9 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
                 if int(g) < len(inner):
                     body, bracket = inner[int(g)]
                     if check_commands(body, safe, hashed, depth + 1) and bracket == "{":
-                        # What follows the group no longer prints where this group's own output goes.
-                        inherit_safe = inherit_hashed = False
+                        # What follows the group, in this stage or after it, no longer prints where this
+                        # group's own output goes.
+                        inherit_safe = inherit_hashed = safe = hashed = False
                         rebound = True
             w = words(st)
             if not w:

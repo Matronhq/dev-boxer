@@ -320,6 +320,24 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; } fi > vars.txt; { env; } > /dev/tty; } > out.txt")
     assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; } fi > vars.txt; } > out.txt")
     assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; } > /dev/tty; fi; } > out.txt")
+    # A loop body or a function runs again after its exec has re-pointed stdout.
+    ["{ while true; do :; env; exec >&2; done; } > out.txt", "{ for i in 1 2; do env; exec >&2; done; } > out.txt",
+     "{ while true; do env; { exec >&2; }; done; } > out.txt", "{ f() { env; exec >&2; }; f; f; } > out.txt"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    assert_nil secret_decision("{ env; exec >&2; } > out.txt")
+    assert_nil secret_decision("{ while true; do (exec >&2); env; done; } > out.txt")
+    # The command after a shell keyword or a case pattern is read as a command.
+    ["while true; do env; done", "if true; then env; fi", "! env", "for i in 1; do cat .env; done", "if env; then :; fi",
+     "until env; do :; done", "if true; then :; else env; fi", "if false; then :; elif env; then :; fi", "coproc env",
+     "case $x in a) env;; esac", "case $x in a) ls;; b) cat .env;; esac", "case $x in a | b) env;; esac",
+     "if true; then if true; then env; fi; fi", "while true; do ! env; done"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    ["echo do env", "if true; then env > out.txt; fi", "while read -r line; do echo \"$line\"; done < list.txt",
+     "case $x in a) ls;; esac", "for f in *.rb; do wc -l \"$f\"; done"].each do |command|
+      assert_nil secret_decision(command), command
+    end
     # An escaped < is an argument, so the > after it is the redirect that wins.
     assert_equal "deny", secret_decision("cat .env >x \\<>/dev/tty")
     assert_nil secret_decision("cat .env >x <>/dev/tty")

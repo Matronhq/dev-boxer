@@ -165,6 +165,11 @@ def masked(stage: str) -> str:
     return "".join(out)
 
 
+KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "coproc"}
+# A loop runs its body again, and a function can be called again, after an exec in it has re-pointed stdout.
+REPEATS = re.compile(r"\b(?:while|until|for|select|function)\b|\(\s*\)")
+
+
 def words(stage: str):
     """The command words after any wrappers (sudo, env, nice ...) and VAR=value assignments."""
     # Backslashes left at the end of a stage (the end of a comment, say) escape nothing, and would stop it being read.
@@ -188,6 +193,17 @@ def words(stage: str):
             kept.append(a)
     w = kept
     while w:
+        # A keyword that opens or continues a compound command is followed by a command: `do env`, `then env`,
+        # `! env`. So is a case pattern, `a) env`. Quoted, these are ordinary command names, and taking them for
+        # keywords only refuses more.
+        if w[0] in KEYWORDS or (w[0].endswith(")") and len(w) > 1):
+            w = w[1:]
+            continue
+        if w[0] == "case" and "in" in w[1:]:
+            w = w[w.index("in") + 1:]
+            while w and not w[0].endswith(")"):
+                w = w[1:]
+            continue
         head = w[0].rsplit("/", 1)[-1]
         if NAME.match(w[0]):
             w = w[1:]
@@ -643,7 +659,7 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
     goes to a file or safe sink / to a file or a sink that prints only a hash or a count. Returns whether one of
     them re-points stdout with exec, here or in a `{ }` group inside (which runs in the same shell; a subshell
     keeps such a change to itself)."""
-    rebound = False
+    rebound, whole = False, cmd
     BUDGET[0] -= 1
     if depth > MAX_DEPTH or BUDGET[0] < 0:
         deny("This command nests subshells or groups too deeply to be checked for printed secrets. Flatten it.")
@@ -721,6 +737,9 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             if safe:
                 continue
             deny(DENY_FILE.format(f=files[0]))
+    if rebound and (outer_safe or outer_hashed) and REPEATS.search(whole):
+        # What runs before the exec runs after it too, the next time round.
+        check_commands(whole, False, False, depth + 1)
     return rebound
 
 

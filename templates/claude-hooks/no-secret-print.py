@@ -84,8 +84,10 @@ def split_unquoted(text: str, seps):
     never a quote or a separator."""
     out, buf, q, i = [], "", None, 0
     seps = sorted(seps, key=len, reverse=True)
+    redirect = False  # the last character read was an unquoted, unescaped >
     while i < len(text):
         c = text[i]
+        after_redirect, redirect = redirect, c == ">" and not q
         if c == "\\" and q != "'":
             buf += text[i:i + 2]
             i += 2
@@ -99,7 +101,7 @@ def split_unquoted(text: str, seps):
             buf += c
         else:
             sep = next((x for x in seps if text.startswith(x, i)), None)
-            if sep == "|" and buf.endswith(">"):
+            if sep == "|" and after_redirect:
                 sep = None  # >| is a redirect, not a pipe
             if sep:
                 out.append(buf)
@@ -375,8 +377,8 @@ def join_continuations(cmd: str, comments: str = "drop") -> str:
         c = cmd[i]
         if comment:
             comment = c != "\n"
-            if comment and c in "'\"`":
-                i += 1
+            if comment and c in "'\"`" + BACKSLASH:
+                i += 1  # in a comment these mean nothing; left in, they could swallow what follows
                 continue
             if c == "#" and comments == "split":
                 c = "\n"  # a # inside the comment's text may be the real start of a comment

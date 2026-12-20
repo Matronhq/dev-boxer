@@ -23,6 +23,7 @@ output goes (a file, a safe sink) counts for the commands inside it. Command sub
 Fails open (allows) if it cannot parse the command, so it never blocks unrelated work.
 """
 import json
+import posixpath
 import re
 import shlex
 import sys
@@ -98,6 +99,8 @@ def split_unquoted(text: str, seps):
             buf += c
         else:
             sep = next((x for x in seps if text.startswith(x, i)), None)
+            if sep == "|" and buf.endswith(">"):
+                sep = None  # >| is a redirect, not a pipe
             if sep:
                 out.append(buf)
                 buf = ""
@@ -137,9 +140,9 @@ def words(stage: str):
     for a in w:
         if skip:
             skip = False
-        elif re.fullmatch(r"\d*(?:>>?|<)&?", a):
+        elif re.fullmatch(r"(?:\d*|&)(?:>>?|<<?<?|<>)[&|]?", a):
             skip = True
-        elif not re.match(r"^\d*>>?|^\d*<", a):
+        elif not re.match(r"^(?:\d*|&)[<>]", a):
             kept.append(a)
     w = kept
     while w:
@@ -164,7 +167,11 @@ def words(stage: str):
     return w
 
 
-TERMINAL = re.compile(r"^/dev/(?:stdout|stderr|tty|console|fd/|pts/)|^/proc/(?:self|\d+|\$\$|\$\{?\w+\}?)/fd/")
+def is_terminal(path: str) -> bool:
+    """The path names a device or a file descriptor, not a file that keeps output out of the transcript. Anything
+    under /dev except /dev/null and /dev/shm, and any /proc/.../fd/N, however the path is spelled."""
+    path = posixpath.normpath(path) if path.startswith("/") else path
+    return bool(re.match(r"^/dev/(?!null$|shm/)|^/proc/.*/fd(?:/|$)", path))
 
 
 def skip_balanced(text: str, i: int) -> int:
@@ -235,7 +242,7 @@ def stdout_redirect(stage: str):
                         target = (shlex.split(rest) or [""])[0]
                     except ValueError:
                         target = "/dev/stdout"
-                    found = "terminal" if TERMINAL.match(target) or not target else "file"
+                    found = "terminal" if is_terminal(target) or not target else "file"
             continue
         i += 1
     return found
@@ -249,7 +256,7 @@ def output_fate(pipe, idx: int, sink=None) -> str:
         # tee copies what it reads to every file it names; a terminal device or file descriptor puts that copy in
         # the transcript whatever happens to tee's own stdout.
         if w and w[0].rsplit("/", 1)[-1] == "tee":
-            if any(re.match(r"^/dev/(?!null$)", a) or TERMINAL.match(a) for a in w[1:] if not a.startswith("-")):
+            if any(is_terminal(a) for a in w[1:] if not a.startswith("-")):
                 return "leak"
         # A process substitution hands the output to another command, which may print it; so may a subshell or a
         # group later in the pipeline, whose commands are not followed here.
@@ -258,7 +265,7 @@ def output_fate(pipe, idx: int, sink=None) -> str:
         to = stdout_redirect(st)
         if to:
             return "safe" if to == "file" else "leak"
-    last = pipe[-1].strip()
+    last = re.sub(r"\s#[^\n]*$", "", pipe[-1].strip())  # a note after the sink changes nothing
     return "safe" if len(pipe) - 1 > idx and (sink or SAFE_SINK_STAGE).match(last) else "through"
 
 
@@ -341,14 +348,20 @@ def ansi_c_escape(cmd: str, i: int):
     return cmd[i:i + 2], 2  # not an escape: the shell keeps both characters
 
 
-def join_continuations(cmd: str, keep_comments: bool = False) -> str:
-    """The command with its line continuations joined, as the shell joins them before it reads the words, and
-    with its comments taken out, so nothing written in a comment is read as part of a command. Telling a comment
-    from a # inside a word takes more of the shell's grammar than is read here, so the caller checks the command
-    both ways (keep_comments), and a wrong guess cannot hide a command; the price is that a comment which itself
-    holds a secret-printing command is refused. An ANSI-C
-    string `$'...'`, where a backslash escapes a quote, is rewritten as an ordinary single-quoted string, so every
-    later step reads its quotes the same way.
+def join_continuations(cmd: str, comments: str = "drop") -> str:
+    """The command with its line continuations joined, as the shell joins them before it reads the words.
+
+    A # that follows a space or an operator is taken as the start of a comment. That is not always right (inside
+    `${ }`, or straight after the bracket that closes a substitution, it is part of a word), and telling the cases
+    apart takes more of the shell's grammar than is read here. So the caller checks the command three ways: with
+    every such comment taken out ("drop"), with its text left in place ("keep"), and with its text left in as a
+    command of its own ("split"). In the last two the comment's quote characters are taken out, so nothing in it
+    can swallow what follows. If any reading would print a secret the command is refused, and a # misjudged in
+    either direction hides nothing. The price is that a comment which itself holds a secret-printing command is
+    refused.
+
+    An ANSI-C string `$'...'` is decoded and rewritten as an ordinary single-quoted string, so every later step
+    reads its quotes the same way.
 
     A backslash followed by a newline disappears, except inside single quotes and inside a comment, where the
     shell keeps both characters. So `.Config.E\\<newline>nv` becomes `.Config.Env`, while a redirect on the line
@@ -358,16 +371,18 @@ def join_continuations(cmd: str, keep_comments: bool = False) -> str:
     single = double = comment = ansi = False  # ansi: inside $'...', where a backslash escapes a quote
     word_ended = True  # the last character read ends a word, so a # here starts a comment
     dollar = False  # the last character kept was an unescaped $
-    braces = 0  # how many ${ ... } expansions are open; a # inside one is never a comment
-    parens = []  # for each open bracket, whether it is a substitution: $( <( >(
     while i < n:
         c = cmd[i]
-        closed_substitution = False
         if comment:
             comment = c != "\n"
+            if comment and c in "'\"`":
+                i += 1
+                continue
+            if c == "#" and comments == "split":
+                c = "\n"  # a # inside the comment's text may be the real start of a comment
         elif single and not ansi:
             single = c != "'"
-        elif c == "\\":
+        elif c == BACKSLASH:
             if ansi:
                 # Decoded as the shell decodes it, into an ordinary single-quoted string, where a quote closes the
                 # string, stands escaped, and reopens it.
@@ -390,19 +405,13 @@ def join_continuations(cmd: str, keep_comments: bool = False) -> str:
                 out.pop()  # the $ of $'...': from here on the string reads as an ordinary quoted one
         elif c == '"':
             double = True
-        elif c == "#" and word_ended and not braces:
+        elif c == "#" and word_ended:
             comment = True
-        elif c == "{" and dollar:
-            braces += 1
-        elif c == "}" and braces:
-            braces -= 1
-        elif c == "(":
-            parens.append(dollar or out[-1:] in (["<"], [">"]))
-        elif c == ")" and parens:
-            closed_substitution = parens.pop()  # what follows it is still the same word
-        word_ended = not (single or double or closed_substitution) and c in " \t\n;|&()<>"
+            if comments == "split":
+                c = "\n"
+        word_ended = not (single or double) and c in " \t\n;|&()<>"
         dollar = c == "$" and not single
-        if keep_comments or not comment:
+        if comments != "drop" or not comment:
             out.append(c)
         i += 1
     return "".join(out)
@@ -537,8 +546,9 @@ MAX_DEPTH = 40  # groups inside groups; far below the interpreter's own recursio
 
 
 def check(cmd: str) -> None:
-    # Read once without its comments and once with them: a # misread either way then hides nothing.
-    for text in dict.fromkeys((join_continuations(cmd), join_continuations(cmd, keep_comments=True))):
+    # Read without its comments, with them, and with each as a command of its own: a # misjudged either way
+    # then hides nothing.
+    for text in dict.fromkeys(join_continuations(cmd, how) for how in ("drop", "keep", "split")):
         check_commands(text, False, False)
 
 

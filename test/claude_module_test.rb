@@ -246,6 +246,25 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision("docker inspect -f $'{{ .Con\\x66ig }}' web")
     assert_equal "deny", secret_decision("cat $'.en\\166'")
     assert_nil secret_decision("docker inspect -f $'{{.State.Status}}\\n' web")
+    # Every redirect operator is kept out of the arguments, alone or attached.
+    ["env &> /dev/tty", "env &>> /dev/tty", "env >& /dev/tty", "env >| /dev/tty", "printenv >& /dev/stderr",
+     "set >| /dev/tty"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    assert_nil secret_decision("env >| out.txt")
+    # A terminal is a terminal however its path is spelled.
+    ["cat .env > /dev/./stdout", "cat .env > /proc/thread-self/fd/1", "cat .env > /dev//tty",
+     "env | tee /dev/../dev/stderr > out.txt"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    assert_nil secret_decision("cat .env > /dev/shm/copy")
+    assert_nil secret_decision("cat .env > /dev/null")
+    # A note after a safe sink changes nothing; a quote inside a comment cannot swallow the next command.
+    assert_nil secret_decision("env | wc -l # count them")
+    assert_nil secret_decision("cat .env | cut -d= -f1 # names only")
+    assert_equal "deny", secret_decision("echo $(case a in a)# it's\n date;; esac); env")
+    assert_equal "deny", secret_decision("echo $(date)#x; env # it's")
+    assert_equal "deny", secret_decision("cat $(date)#x .env")
     # Commands that print a whole object need a hash or a count: `cut -d= -f1` passes lines without an "=".
     assert_equal "deny", secret_decision("docker inspect web | cut -d= -f1")
     assert_equal "deny", secret_decision("docker compose config | cut -d= -f1")

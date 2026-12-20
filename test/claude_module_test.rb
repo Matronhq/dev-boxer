@@ -269,6 +269,8 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision("cat $(date)#x .env")
     assert_equal "deny", secret_decision("cat $(date)#x \\\n.env")
     assert_equal "deny", secret_decision("cat $(date)#x \\\n> /dev/null; env")
+    assert_nil secret_decision("echo $(date)#x \\\n'a; env' > out.txt")
+    assert_equal "deny", secret_decision("ls # note \\\nenv")
     assert_equal "deny", secret_decision("echo $(date)#\\'; env")
     # Commands that print a whole object need a hash or a count: `cut -d= -f1` passes lines without an "=".
     assert_equal "deny", secret_decision("docker inspect web | cut -d= -f1")

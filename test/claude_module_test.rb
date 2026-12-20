@@ -310,6 +310,13 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "{ if true; then exec >&2; fi; env; } > out.txt"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
+    # A `{ }` group inside runs in the same shell, so its exec counts for what follows; a subshell's does not.
+    assert_equal "deny", secret_decision("{ { exec >&2; }; env; } > out.txt")
+    assert_equal "deny", secret_decision("{ { { exec >&2; }; }; cat .env; } | sha256sum")
+    assert_nil secret_decision("{ ( exec >&2 ); env; } > out.txt")
+    assert_nil secret_decision("{ env; { exec >&2; }; } > out.txt")
+    # exec as an argument is not exec.
+    assert_nil secret_decision("{ echo exec > /dev/null; env; } > out.txt")
     assert_nil secret_decision("{ env; exec >&2; } > out.txt")
     assert_nil secret_decision("{ exec ls; env; } > out.txt")
     # The value of a format option is a format even when it is `--`.

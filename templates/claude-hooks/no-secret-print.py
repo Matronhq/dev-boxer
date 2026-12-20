@@ -496,7 +496,8 @@ def ungroup(cmd: str):
     read: left in place they hide the program name, cling to a redirect target, or trail after a safe sink. A
     group that holds one simple command with no redirect of its own, and begins its stage, is put back bare, so `(env) > file`
     reads as `env > file` and `env | (wc -l)` as `env | wc -l`. Any other group becomes a `__group_N__` word,
-    and its commands are returned to be checked on their own, knowing where the group's output goes.
+    and its commands are returned, each with its opening bracket, to be checked on their own, knowing where the
+    group's output goes.
 
     Brackets only open a group where the shell reads a command; `$( )`, `<( )`, `>( )`, `name=( )` and quoted or
     escaped brackets are left as written. A bracket with no partner is left as written too. Comments are already
@@ -601,7 +602,7 @@ def ungroup(cmd: str):
             out.append(" " + simple + " ")
         else:
             out.append(" __group_%d__ " % len(inner))
-            inner.append(body)
+            inner.append((body, cmd[start]))
         pos = end
     out.append(cmd[pos:])
     return "".join(out), inner
@@ -618,19 +619,42 @@ def check(cmd: str) -> None:
         check_commands(text, False, False)
 
 
+EXEC_PREFIX = {"command", "builtin", "if", "then", "else", "elif", "do", "while", "until", "!", "time", "{"}
+
+
 def exec_redirects(stage: str) -> bool:
-    """The stage names exec and holds an unquoted redirect, so it may re-point stdout for what follows."""
+    """The stage runs exec with a redirect, which re-points stdout for what follows in the same shell. exec
+    counts where a command word stands: after assignments, redirects, `command`, `builtin` and reserved words,
+    quoted or not. As an argument (`echo exec > file`) it does not."""
     try:
-        parts = [b for a in shlex.split(re.sub(r"\\+\s*$", "", stage)) for b in re.split(r"[<>&]", a)]
-        named = "exec" in [b.rsplit("/", 1)[-1] for b in parts]
+        tokens = shlex.split(re.sub(r"\\+\s*$", "", stage))
     except ValueError:
-        named = "exec" in stage
-    return named and bool(re.search(r"[<>]", masked(stage)))
+        return "exec" in stage and bool(re.search(r"[<>]", stage))
+    if not re.search(r"[<>]", masked(stage)):
+        return False
+    shape = [m for m in re.split(r"[ \t\r\n]+", masked(stage)) if m]
+    if len(shape) != len(tokens):
+        return "exec" in tokens
+    skip = False
+    for a, m in zip(tokens, shape):
+        if skip:
+            skip = False
+        elif re.fullmatch(r"(?:\d*|&)(?:>>?|<<?<?|<>)[&|]?", m):
+            skip = True  # a redirect operator standing alone: its target follows
+        elif re.match(r"^(?:\d*|&)[<>]", m) or NAME.match(a) or a in EXEC_PREFIX or (a.startswith("-") and a != "-"):
+            continue
+        else:
+            # The command word, with any redirect attached to it taken off: `exec>&2`.
+            return re.split(r"[<>&]", m)[0] != "" and re.split(r"[<>&]", a)[0].rsplit("/", 1)[-1] == "exec"
+    return False
 
 
-def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 0) -> None:
+def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 0) -> bool:
     """Check each command. outer_safe / outer_hashed: these commands sit in a subshell or group whose own output
-    goes to a file or safe sink / to a file or a sink that prints only a hash or a count."""
+    goes to a file or safe sink / to a file or a sink that prints only a hash or a count. Returns whether one of
+    them re-points stdout with exec, here or in a `{ }` group inside (which runs in the same shell; a subshell
+    keeps such a change to itself)."""
+    rebound = False
     BUDGET[0] -= 1
     if depth > MAX_DEPTH or BUDGET[0] < 0:
         deny("This command nests subshells or groups too deeply to be checked for printed secrets. Flatten it.")
@@ -646,17 +670,20 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
         pipe = stages(seg)
         # `exec` with a redirect and no command re-points stdout for everything after it here, so where the
         # group's own output goes no longer says where these commands print.
-        # However exec is reached (`command exec`, a leading redirect, quotes), a stage that names it and holds a
-        # redirect is taken to do this; refusing a little more is the safe side.
         if any(exec_redirects(st) for st in pipe):
             inherit_safe = inherit_hashed = False
+            rebound = True
         for idx, st in enumerate(pipe):
             fate, hash_fate = output_fate(pipe, idx), output_fate(pipe, idx, HASH_SINK_STAGE)
             safe = fate == "safe" or (fate == "through" and inherit_safe)
             hashed = hash_fate == "safe" or (hash_fate == "through" and inherit_hashed)
             for g in GROUP.findall(st):
                 if int(g) < len(inner):
-                    check_commands(inner[int(g)], safe, hashed, depth + 1)
+                    body, bracket = inner[int(g)]
+                    if check_commands(body, safe, hashed, depth + 1) and bracket == "{":
+                        # What follows the group no longer prints where this group's own output goes.
+                        inherit_safe = inherit_hashed = False
+                        rebound = True
             w = words(st)
             if not w:
                 continue
@@ -702,6 +729,7 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             if safe:
                 continue
             deny(DENY_FILE.format(f=files[0]))
+    return rebound
 
 
 def main() -> None:

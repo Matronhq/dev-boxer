@@ -172,12 +172,18 @@ REPEATS = re.compile(r"\b(?:while|until|for|select|function)\b|\(\s*\)")
 
 def pattern_end(spelt: str) -> int:
     """Where the `)` that ends a case pattern stands in this word, by its masked spelling, or -1. The `)` of a
-    substitution or of any bracket opened in the same word, `x=$(date)`, is not one."""
-    depth, at = 0, -1
+    substitution or of any bracket opened in the same word, `x=$(date)`, is not one, nor is one inside `${ }`."""
+    depth, braces, at = 0, 0, -1
     for i, c in enumerate(spelt):
         if c == "(" and i == 0:
             continue  # the optional bracket that opens a pattern, `(a) command`
-        if c == "(":
+        if c == "{" and spelt[i - 1:i] == "$" and i > 0:
+            braces += 1
+        elif c == "}" and braces:
+            braces -= 1
+        elif braces:
+            continue  # inside ${ }, where a bracket is text
+        elif c == "(":
             depth += 1
         elif c == ")":
             if depth:
@@ -675,10 +681,16 @@ MAX_DEPTH = 40  # groups inside groups; far below the interpreter's own recursio
 BUDGET = [5000]  # groups checked for one command, over all readings: a bound on the work, not on honest commands
 
 
+DISTRUST = [False]  # see check
+
+
 def check(cmd: str) -> None:
     # Read each way a # can be taken (see join_continuations): one misjudged in either direction then hides
     # nothing.
     for text in dict.fromkeys(join_continuations(cmd, how) for how in ("drop", "keep", "none", "split")):
+        # A function that re-points stdout with exec does so for whoever calls it, wherever it was defined. Which
+        # calls reach which function is not followed: with both in the command, no group's own output is trusted.
+        DISTRUST[0] = bool(re.search(r"\bfunction\b|\(\s*\)", text)) and "exec" in re.sub(r"['\"\\]", "", text)
         check_commands(text, False, False)
 
 
@@ -709,6 +721,8 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
     them re-points stdout with exec, here or in a `{ }` group inside (which runs in the same shell; a subshell
     keeps such a change to itself)."""
     rebound, whole = False, cmd
+    if DISTRUST[0]:
+        outer_safe = outer_hashed = False
     BUDGET[0] -= 1
     if depth > MAX_DEPTH or BUDGET[0] < 0:
         deny("This command nests subshells or groups too deeply to be checked for printed secrets. Flatten it.")
@@ -717,8 +731,8 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
     readings = [segments(cmd)]
     if segments(cmd, True) != readings[0]:
         readings.append(segments(cmd, True))
-    for seg in (seg for reading in readings for seg in ["\0"] + reading):
-        if seg == "\0":  # the start of a reading
+    for seg in (seg for reading in readings for seg in [None] + reading):
+        if seg is None:  # the start of a reading
             inherit_safe, inherit_hashed = outer_safe, outer_hashed
             continue
         pipe = stages(seg)

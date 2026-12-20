@@ -327,6 +327,8 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     end
     assert_nil secret_decision("{ env; exec >&2; } > out.txt")
     assert_nil secret_decision("{ echo 'do not exec this' > note.txt; env; } > out.txt")
+    assert_nil secret_decision("f() { ls; }; { f; env; } > out.txt")
+    assert_nil secret_decision("f() { exec >&2; }; f; env > out.txt")
     assert_nil secret_decision("{ while true; do (exec >&2); env; done; } > out.txt")
     # The command after a shell keyword or a case pattern is read as a command.
     ["while true; do env; done", "if true; then env; fi", "! env", "for i in 1; do cat .env; done", "if env; then :; fi",
@@ -345,6 +347,8 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "if { true; } then { env; } fi", "case $x in (a) env;; esac",
      "case $x in @(a) ) env;; esac", "case $x in a) ls;; @(b) ) cat .env;; esac", "case $x in a | b ) env;; esac",
      "case $x in @(a)) env;; esac", "case $x in a) ls;; +(b))cat .env;; esac",
+     "x=${x:-)foo} env", "x=${x:-)foo} cat .env", "{ exec >&2\n\u0000\nenv; } > out.txt",
+     "f() { exec >&2; }; { f; env; } > out.txt", "function f { exec >&2; }; { f; cat .env; } | sha256sum",
      "{ trap 'exec >&2' DEBUG; env; } > out.txt", "{ trap 'eval \"exec >&2\"' DEBUG; : ; cat .env; } > out.txt"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end

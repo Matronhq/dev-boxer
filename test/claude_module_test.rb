@@ -139,6 +139,11 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision(%(docker inspect -f{{.Config.E\\\nnv}} web))
     # A backslash at the end of a comment joins nothing, so the redirect on the next line is not this command's.
     assert_equal "deny", secret_decision(%(docker inspect -f '{{.Config.Env}}' web # \\\n> /dev/null))
+    # Both at once: the first backslash joins the name, the comment's backslash joins nothing.
+    assert_equal "deny", secret_decision(%(docker inspect -f"{{.Config.E\\\nnv}}" web # \\\n> /dev/null))
+    # Any number of backslashes at the end of a stage still leaves it readable.
+    assert_equal "deny", secret_decision(%(docker inspect web # \\\\\n))
+    assert_equal "deny", secret_decision(%(cat .env # \\\\))
     # A process substitution is not a file: its command prints what it is given.
     assert_equal "deny", secret_decision(%(docker inspect --format '{{json .Config}}' web > >(cat)))
     assert_equal "deny", secret_decision(%(docker inspect --format '{{json .Config}}' web | tee >(cat) | wc -c))

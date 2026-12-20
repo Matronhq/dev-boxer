@@ -118,8 +118,8 @@ def unquoted(stage: str) -> str:
 
 def words(stage: str):
     """The command words after any wrappers (sudo, env, nice ...) and VAR=value assignments."""
-    # A backslash left at the end of a line (a continuation whose next line is another stage here) escapes nothing.
-    stage = re.sub(r"\\\s*$", "", stage)
+    # Backslashes left at the end of a stage (the end of a comment, say) escape nothing, and would stop it being read.
+    stage = re.sub(r"\\+\s*$", "", stage)
     try:
         w = shlex.split(stage, comments=False)
     except ValueError:
@@ -227,22 +227,41 @@ def exact_key_grep(w) -> bool:
     return not any(SECRETISH.search(k) for k in m.group(1).split("|"))
 
 
-def check(cmd: str) -> None:
-    """Deny the command if it prints secrets as written, or with its backslash line continuations joined.
+def join_continuations(cmd: str) -> str:
+    """The command with its line continuations joined, as the shell joins them before it reads the words.
 
-    The shell joins a line ended by a backslash to the next one before it reads the words, so
-    `.Config.E\\<newline>nv` is `.Config.Env`: the joined reading catches a name split across lines. The shell does
-    not join inside a comment or single quotes, where joining could make a command look redirected when it is
-    not, so the command is checked as written too, and either reading can refuse it.
+    A backslash followed by a newline disappears, except inside single quotes and inside a comment, where the
+    shell keeps both characters. So `.Config.E\\<newline>nv` becomes `.Config.Env`, while a redirect on the line
+    after a comment that ends in a backslash stays a command of its own.
     """
-    check_reading(cmd)
-    joined = cmd.replace("\\\n", "")
-    if joined != cmd:
-        check_reading(joined)
+    out, i, n = [], 0, len(cmd)
+    single = double = comment = False
+    while i < n:
+        c = cmd[i]
+        if comment:
+            comment = c != "\n"
+        elif single:
+            single = c != "'"
+        elif c == "\\":
+            if cmd[i + 1:i + 2] != "\n":
+                out.append(cmd[i:i + 2])
+            i += 2
+            continue
+        elif double:
+            double = c != '"'
+        elif c == "'":
+            single = True
+        elif c == '"':
+            double = True
+        elif c == "#" and (i == 0 or cmd[i - 1] in " \t\n;|&("):
+            comment = True
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
-def check_reading(cmd: str) -> None:
-    for seg in segments(cmd):
+def check(cmd: str) -> None:
+    for seg in segments(join_continuations(cmd)):
         pipe = stages(seg)
         for idx, st in enumerate(pipe):
             w = words(st)

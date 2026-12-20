@@ -349,10 +349,11 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "case $x in @(a)) env;; esac", "case $x in a) ls;; +(b))cat .env;; esac",
      "x=${x:-)foo} env", "x=${x:-)foo} cat .env", "{ exec >&2\n\u0000\nenv; } > out.txt",
      "f() { exec >&2; }; { f; env; } > out.txt", "function f { exec >&2; }; { f; cat .env; } | sha256sum",
+     "case x in x)A='v)z' env;; esac", "case x in x)A='v)z' cat .env;; esac", "case x in 'x)'y)'e'nv;; esac",
      "{ trap 'exec >&2' DEBUG; env; } > out.txt", "{ trap 'eval \"exec >&2\"' DEBUG; : ; cat .env; } > out.txt"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
-    ["echo do env", "if true; then env > out.txt; fi", "while read -r line; do echo \"$line\"; done < list.txt",
+    ["echo do env", "'do' ls", "if true; then env > out.txt; fi", "while read -r line; do echo \"$line\"; done < list.txt",
      "case $x in a) ls;; esac", "for f in *.rb; do wc -l \"$f\"; done"].each do |command|
       assert_nil secret_decision(command), command
     end

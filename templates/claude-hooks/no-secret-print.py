@@ -205,10 +205,12 @@ def words(stage: str):
     # operator is one only where it was written unquoted, so each word is judged by its masked spelling.
     shape = [m for m in re.split(r"[ \t\r\n]+", masked(stage)) if m]  # the characters shlex splits on
     lined_up = len(shape) == len(w)
+    # Each word as it was written, quotes and all; the masked spelling has one character for each of the stage's.
+    written = [stage[m.start():m.end()] for m in re.finditer(r"[^ \t\r\n]+", masked(stage))] if lined_up else w
     if not lined_up:
         shape = ["Q"] * len(w)  # cannot line the words up: take none of them for a redirect, so none is dropped
-    kept, spelt, skip = [], [], False
-    for a, m in zip(w, shape):
+    kept, spelt, raw, skip = [], [], [], False
+    for a, m, r in zip(w, shape, written):
         if skip:
             skip = False
         elif re.fullmatch(r"(?:\d*|&)(?:>>?|<<?<?|<>)[&|]?", m):
@@ -216,32 +218,39 @@ def words(stage: str):
         elif not re.match(r"^(?:\d*|&)[<>]", m):
             kept.append(a)
             spelt.append(m if lined_up else a)
+            raw.append(r)
     w = kept
     # A keyword that opens or continues a compound command is followed by a command: `do env`, `then env`,
     # `! env`. So is a case pattern, `a) env` or `a)env`. Only a `)` written unquoted ends a pattern, which the
     # masked spelling tells; where the words could not be lined up with it, every `)` counts.
     while w:
-        if w[0] in KEYWORDS:
-            w, spelt = w[1:], spelt[1:]
+        if w[0] in KEYWORDS and spelt[0] == w[0]:  # written unquoted: `'do' env` runs a command called do
+            w, spelt, raw = w[1:], spelt[1:], raw[1:]
         elif pattern_end(spelt[0]) >= 0:
-            tail = spelt[0][pattern_end(spelt[0]) + 1:]
+            cut = pattern_end(spelt[0]) + 1
+            tail = spelt[0][cut:]
             if not tail:
-                w, spelt = w[1:], spelt[1:]
+                w, spelt, raw = w[1:], spelt[1:], raw[1:]
             else:
-                # The command written straight after the pattern; quoted, its end is the best that can be told.
-                text = w[0][-len(tail):] if "Q" not in tail else w[0].rsplit(")", 1)[-1] or w[0]
-                w, spelt = [text] + w[1:], ["Q"] + spelt[1:]
+                # The command written straight after the pattern, read from where the pattern ends as written.
+                try:
+                    text = "".join(shlex.split(raw[0][cut:])) if lined_up else tail
+                except ValueError:
+                    text = tail
+                w, spelt, raw = [text] + w[1:], [tail if lined_up else "Q"] + spelt[1:], [raw[0][cut:]] + raw[1:]
+                if not lined_up:
+                    break
         elif spelt[1:2] == [")"]:
             # A pattern whose own brackets are balanced, `@(a|b) )`, or the last of several, `a | b )`.
-            w, spelt = w[2:], spelt[2:]
+            w, spelt, raw = w[2:], spelt[2:], raw[2:]
         elif GROUP.fullmatch(w[0]) and w[1:2] and w[1] in KEYWORDS:
             # A group as the condition, `if (true) then env`: the command is what follows the keyword.
-            w, spelt = w[1:], spelt[1:]
+            w, spelt, raw = w[1:], spelt[1:], raw[1:]
         elif w[0] == "case" and "in" in w[1:]:
             at = w.index("in") + 1
-            w, spelt = w[at:], spelt[at:]
+            w, spelt, raw = w[at:], spelt[at:], raw[at:]
             while w and pattern_end(spelt[0]) < 0:
-                w, spelt = w[1:], spelt[1:]
+                w, spelt, raw = w[1:], spelt[1:], raw[1:]
         else:
             break
     while w:

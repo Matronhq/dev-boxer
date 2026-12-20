@@ -315,8 +315,14 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision("{ { { exec >&2; }; }; cat .env; } | sha256sum")
     assert_nil secret_decision("{ ( exec >&2 ); env; } > out.txt")
     assert_nil secret_decision("{ env; { exec >&2; }; } > out.txt")
-    # exec as an argument is not exec.
-    assert_nil secret_decision("{ echo exec > /dev/null; env; } > out.txt")
+    # exec is matched as any word of a stage that holds a redirect, however it is reached.
+    ["{ x+=1 exec >&2; env; } > out.txt", "{ a[0]=1 exec >&2; env; } > out.txt",
+     "{ case a in a) exec >&2;; esac; env; } > out.txt", "{ {fd}>/dev/null exec >&2; env; } > out.txt"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # The price: exec as a mere argument beside a redirect is refused too.
+    assert_equal "deny", secret_decision("{ echo exec > /dev/null; env; } > out.txt")
+    assert_nil secret_decision("{ echo exec; env; } > out.txt")
     assert_nil secret_decision("{ env; exec >&2; } > out.txt")
     assert_nil secret_decision("{ exec ls; env; } > out.txt")
     # The value of a format option is a format even when it is `--`.

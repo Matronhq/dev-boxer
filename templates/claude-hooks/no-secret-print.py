@@ -619,34 +619,19 @@ def check(cmd: str) -> None:
         check_commands(text, False, False)
 
 
-EXEC_PREFIX = {"command", "builtin", "if", "then", "else", "elif", "do", "while", "until", "!", "time", "{"}
-
-
 def exec_redirects(stage: str) -> bool:
-    """The stage runs exec with a redirect, which re-points stdout for what follows in the same shell. exec
-    counts where a command word stands: after assignments, redirects, `command`, `builtin` and reserved words,
-    quoted or not. As an argument (`echo exec > file`) it does not."""
+    """The stage names exec and holds an unquoted redirect, so it may re-point stdout for what follows.
+
+    exec can be reached in more ways than are worth telling apart (after `name+=value` or a `{fd}>` redirect,
+    inside a one-line `case` branch, through `command`), so any word that is exec counts, with or without a
+    redirect attached. The price is a refusal when exec is only an argument (`echo exec > file`) or cannot reach
+    the commands that follow (in a pipeline stage, in a function that is defined but not called)."""
     try:
-        tokens = shlex.split(re.sub(r"\\+\s*$", "", stage))
+        parts = [b for a in shlex.split(re.sub(r"\\+\s*$", "", stage)) for b in re.split(r"[<>&;()]", a)]
+        named = "exec" in [b.rsplit("/", 1)[-1] for b in parts]
     except ValueError:
-        return "exec" in stage and bool(re.search(r"[<>]", stage))
-    if not re.search(r"[<>]", masked(stage)):
-        return False
-    shape = [m for m in re.split(r"[ \t\r\n]+", masked(stage)) if m]
-    if len(shape) != len(tokens):
-        return "exec" in tokens
-    skip = False
-    for a, m in zip(tokens, shape):
-        if skip:
-            skip = False
-        elif re.fullmatch(r"(?:\d*|&)(?:>>?|<<?<?|<>)[&|]?", m):
-            skip = True  # a redirect operator standing alone: its target follows
-        elif re.match(r"^(?:\d*|&)[<>]", m) or NAME.match(a) or a in EXEC_PREFIX or (a.startswith("-") and a != "-"):
-            continue
-        else:
-            # The command word, with any redirect attached to it taken off: `exec>&2`.
-            return re.split(r"[<>&]", m)[0] != "" and re.split(r"[<>&]", a)[0].rsplit("/", 1)[-1] == "exec"
-    return False
+        named = "exec" in stage
+    return named and bool(re.search(r"[<>]", masked(stage)))
 
 
 def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 0) -> bool:

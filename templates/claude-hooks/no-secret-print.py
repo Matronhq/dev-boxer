@@ -708,6 +708,7 @@ def ungroup(cmd: str):
     test = False  # inside `[[ ]]`
     held = []  # the state above and below as it stood when each open substitution began
     last_at_cmd = False  # the last word read was written as the command
+    sub_end, glued = -2, False  # where the last substitution closed / the word being read began right there
     cased = was_cased = 0  # how far into `case WORD in` the words read so far are: 1 case, 2 the word, 3 in
     dollar = -2  # where the last unescaped $ stood
     i, n = 0, len(cmd)
@@ -738,7 +739,9 @@ def ungroup(cmd: str):
             keyword = word in COMMAND_WORDS and (word_at_cmd or shut or ended)
             # An empty case, `case x in esac`, ends on an esac that follows its `in` directly.
             # The word may be read in several pieces, where it holds a substitution or a space inside one.
-            cased = {0: 1 if word == "case" and word_at_cmd else 0, 1: 2, 2: 3 if word == "in" else 2, 3: 0}[cased]
+            # Text written straight after a substitution is more of the same word, not an `in` of its own.
+            cased = {0: 1 if word == "case" and word_at_cmd else 0, 1: 2,
+                     2: 3 if word == "in" and not glued else 2, 3: 0}[cased]
             ended = ((word in ("fi", "done", "esac") and word_at_cmd) or (word == "]]" and test)
                      or (word == "esac" and was_cased == 3))
             was_cased = cased
@@ -755,7 +758,7 @@ def ungroup(cmd: str):
             single = c != "'"
         elif c == "\\":
             if not word:
-                word_start, word_at_cmd = i, at_cmd
+                word_start, word_at_cmd, glued = i, at_cmd, i == sub_end + 1
             word += "\\x"
             i += 2
             continue
@@ -764,7 +767,7 @@ def ungroup(cmd: str):
         elif c in "'\"":
             single, double = c == "'", c == '"'
             if not word:
-                word_start, word_at_cmd = i, at_cmd
+                word_start, word_at_cmd, glued = i, at_cmd, i == sub_end + 1
             word += "q"
         elif c in " \t":
             end_word(i)
@@ -808,6 +811,7 @@ def ungroup(cmd: str):
                 ended, shut, lead, test, cased, was_cased = held.pop()
                 if cased == 1:
                     cased = 2  # the substitution was itself the word of the case, or the start of it
+                sub_end = i
         elif c in "<>":
             # Digits just before a redirect are its file descriptor, not a word.
             if word.isdigit():
@@ -816,7 +820,7 @@ def ungroup(cmd: str):
             target = cmd[i + 1:i + 2] != "("
         else:
             if not word:
-                word_start, word_at_cmd = i, at_cmd
+                word_start, word_at_cmd, glued = i, at_cmd, i == sub_end + 1
             word += c
             if c == "$":
                 dollar = i

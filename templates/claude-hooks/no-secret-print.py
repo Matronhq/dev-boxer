@@ -46,6 +46,8 @@ SAFE_SINK_STAGE = re.compile(
     r"^(?:cut\s+(?:-d\s*['\"]?=['\"]?\s+-f\s*1|-f\s*1\s+-d\s*['\"]?=['\"]?)|wc|sha\d*sum|md5sum|b2sum)(?:\s+-[a-z]+)*\s*$"
 )
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# An assignment before a command, as the shell takes one: `x=1`, `x+=1`, `a[0]=1`.
+ASSIGNS = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
 # Wrappers that run another command, with the options of each that take a separate argument (short and long;
 # a long option written --name=value takes none).
 WRAPPERS = {
@@ -217,9 +219,9 @@ def words(stage: str):
     for a, m, r in zip(w, shape, written):
         if skip:
             skip = False
-        elif re.fullmatch(r"(?:\d*|&)(?:>>?|<<?<?|<>)[&|]?", m):
+        elif re.fullmatch(r"(?:\d*|&|\{\w+\})(?:>>?|<<?<?|<>)[&|]?", m):
             skip = True
-        elif not re.match(r"^(?:\d*|&)[<>]", m):
+        elif not re.match(r"^(?:\d*|&|\{\w+\})[<>]", m):
             kept.append(a)
             spelt.append(m if lined_up else a)
             raw.append(r)
@@ -259,11 +261,13 @@ def words(stage: str):
             break
     while w:
         head = w[0].rsplit("/", 1)[-1]
-        if NAME.match(w[0]):
+        if ASSIGNS.match(w[0]):
             # The value may run on over spaces inside brackets, `x=$(( 1 + 2 ))`: it ends where they balance.
-            open_, w = w[0].count("(") - w[0].count(")"), w[1:]
+            # Only brackets written unquoted count, which the masked spelling tells.
+            marks = spelt[len(spelt) - len(w):]
+            open_, w, marks = marks[0].count("(") - marks[0].count(")"), w[1:], marks[1:]
             while open_ > 0 and w:
-                open_, w = open_ + w[0].count("(") - w[0].count(")"), w[1:]
+                open_, w, marks = open_ + marks[0].count("(") - marks[0].count(")"), w[1:], marks[1:]
             continue
         if head not in WRAPPERS:
             break
@@ -347,7 +351,8 @@ def stdout_redirect(stage: str):
             i += 1
             if stage[i:i + 1] in (">", "|"):
                 i += 1
-            if fd.lstrip("0") == "1" if (fd or both) else True:  # 01> is 1>, however many zeros
+            named_fd = bool(re.search(r"\{\w+\}$", stage[:end]))  # `{fd}>file` opens a new descriptor, not stdout
+            if not named_fd and (fd.lstrip("0") == "1" if (fd or both) else True):  # 01> is 1>, however many zeros
                 rest = stage[i:].lstrip()
                 if rest.startswith("&"):
                     target = re.match(r"&\s*([^\s&|;<>]*)", rest).group(1)
@@ -743,10 +748,10 @@ def exec_redirects(stage: str) -> bool:
         named = "exec" in re.sub(r"['\"\\]", "", stage) if quoted else "exec" in [b.rsplit("/", 1)[-1] for b in parts]
         # A command word that is an expansion may be exec too: `e=exec; $e >&2`.
         # A command word with an expansion anywhere in it may spell exec too: `e=exec; $e >&2`, `ex$c >&2`.
-        # What may stand before it: `command`, `builtin`, an assignment words() leaves in (`x+=1`, `a[0]=1`)
-        # and a redirect to a named descriptor (`{fd}>file`).
-        w = [a for a in (words(stage) or [])
-             if a not in ("command", "builtin") and not re.match(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=|\{\w+\}[<>]", a)]
+        # words() has taken off the assignments and redirects before it; `command` and `builtin` may remain.
+        w = words(stage) or []
+        while w[:1] in (["command"], ["builtin"]):
+            w = w[1:]
         named = named or bool(w and re.search(r"[$`]", w[0]))
         # Under eval or trap an expansion may hold the exec and its redirect both.
         if quoted and re.search(r"[$`]", stage):

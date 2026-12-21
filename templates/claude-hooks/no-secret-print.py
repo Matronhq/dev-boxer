@@ -172,6 +172,13 @@ KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "cop
 REPEATS = re.compile(r"\b(?:while|until|for|select|function)\b|\(\s*\)")
 
 
+def expands(text: str, at: int) -> bool:
+    """The `{` at this place opens a `${ }` expansion: a `$` stands before it that is not the second of `$$`,
+    the shell's own process number, after which a brace is plain text."""
+    dollars = len(text[:at]) - len(text[:at].rstrip("$"))
+    return dollars % 2 == 1
+
+
 def pattern_end(spelt: str) -> int:
     """Where the `)` that ends a case pattern stands in this word, by its masked spelling, or -1. The `)` of a
     substitution or of any bracket opened in the same word, `x=$(date)`, is not one, nor is one inside `${ }`."""
@@ -183,7 +190,7 @@ def pattern_end(spelt: str) -> int:
             ticks = not ticks
         elif ticks:
             continue  # inside backticks, where a bracket belongs to the substitution
-        elif c == "{" and spelt[i - 1:i] == "$" and i > 0:
+        elif c == "{" and expands(spelt, i):
             braces += 1
         elif c == "}" and braces:
             braces -= 1
@@ -269,7 +276,7 @@ def words(stage: str):
             open_ = braces = 0
             while w:
                 for k, c in enumerate(marks[0]):
-                    if c == "{" and marks[0][k - 1:k] == "$" and k > 0:
+                    if c == "{" and expands(marks[0], k):
                         braces += 1
                     elif c == "}" and braces:
                         braces -= 1
@@ -345,7 +352,7 @@ def stdout_redirect(stage: str):
             i += 1
         elif c in "'\"":
             q = c
-        elif c == "`" or c == "(" or (c == "{" and stage[i - 1:i] == "$" and i > 0):
+        elif c == "`" or c == "(" or (c == "{" and expands(stage, i)):
             # What is written inside a substitution, an expansion or an array belongs to it, not to this stage.
             i = skip_balanced(stage, i)
             continue

@@ -806,6 +806,8 @@ def ungroup(cmd: str):
                 # The words inside a substitution say nothing about what follows it: a `fi` in there ends no
                 # condition out here, and a condition that ended before it has still ended.
                 ended, shut, lead, test, cased, was_cased = held.pop()
+                if cased == 1:
+                    cased = 2  # the substitution was itself the word of the case, or the start of it
         elif c in "<>":
             # Digits just before a redirect are its file descriptor, not a word.
             if word.isdigit():

@@ -209,8 +209,38 @@ def pattern_end(spelt: str) -> int:
     return at
 
 
+def fold_substitutions(stage: str) -> str:
+    """The stage with each `$( )`, `${ }` and backtick substitution replaced by one plain word, `$__sub__`.
+
+    What is written inside one belongs to it: its spaces, quotes and brackets say nothing about where the words
+    of this stage begin and end, and read as if they did they hide the command that follows
+    (`x="$(echo "(")" env`). A substitution is one inside double quotes too."""
+    out, i, n, q = [], 0, len(stage), None
+    while i < n:
+        c = stage[i]
+        if c == "\\" and q != "'":
+            out.append(stage[i:i + 2])
+            i += 2
+            continue
+        if q == "'":
+            q = None if c == "'" else q
+        elif c == "`" or (c == "$" and stage[i + 1:i + 2] == "(") or (
+                c == "$" and stage[i + 1:i + 2] == "{" and expands(stage, i + 1)):
+            i = skip_balanced(stage, i if c == "`" else i + 1)
+            out.append("$__sub__")
+            continue
+        elif q:
+            q = None if c == q else q
+        elif c in "'\"":
+            q = c
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def words(stage: str):
     """The command words after any wrappers (sudo, env, nice ...) and VAR=value assignments."""
+    stage = fold_substitutions(stage)
     # Backslashes left at the end of a stage (the end of a comment, say) escape nothing, and would stop it being read.
     stage = re.sub(r"\\+\s*$", "", stage)
     try:
@@ -728,7 +758,9 @@ def ungroup(cmd: str):
     for start, end, body, begins_stage in spans:
         out.append(cmd[pos:start])
         simple = re.sub(r"[\s;]+$", "", body)
-        if begins_stage and simple.strip() and not re.search(r"[;\n|&(){}#\\<>]", simple):
+        # Not when stdout may be re-pointed from elsewhere (see check): a trap can do it between the group's
+        # redirect and its command, which a bare command with the same redirect would not show.
+        if begins_stage and simple.strip() and not re.search(r"[;\n|&(){}#\\<>]", simple) and not DISTRUST[0]:
             out.append(" " + simple + " ")
         else:
             out.append(" __group_%d__ " % len(inner))
@@ -755,7 +787,7 @@ def check(cmd: str) -> None:
         # That is known only once the command has been read, so such a command is read a second time.
         DISTRUST[0] = REBINDS[0] = False
         check_commands(text, False, False)
-        if REBINDS[0] and re.search(r"\bfunction\b|\(\s*\)", text):
+        if REBINDS[0] and re.search(r"\bfunction\b|\(\s*\)|\btrap\b", text):
             DISTRUST[0] = True
             check_commands(text, False, False)
 

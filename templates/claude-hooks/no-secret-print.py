@@ -173,11 +173,15 @@ REPEATS = re.compile(r"\b(?:while|until|for|select|function)\b|\(\s*\)")
 def pattern_end(spelt: str) -> int:
     """Where the `)` that ends a case pattern stands in this word, by its masked spelling, or -1. The `)` of a
     substitution or of any bracket opened in the same word, `x=$(date)`, is not one, nor is one inside `${ }`."""
-    depth, braces, at = 0, 0, -1
+    depth, braces, ticks, at = 0, 0, False, -1
     for i, c in enumerate(spelt):
         if c == "(" and i == 0:
             continue  # the optional bracket that opens a pattern, `(a) command`
-        if c == "{" and spelt[i - 1:i] == "$" and i > 0:
+        if c == "`":
+            ticks = not ticks
+        elif ticks:
+            continue  # inside backticks, where a bracket belongs to the substitution
+        elif c == "{" and spelt[i - 1:i] == "$" and i > 0:
             braces += 1
         elif c == "}" and braces:
             braces -= 1
@@ -583,6 +587,7 @@ def ungroup(cmd: str):
     shut = False  # a `}` has just closed a group
     ended = False  # the word before ended a compound command: `fi`, `done`, `esac`, or the `]]` of a test
     test = False  # inside `[[ ]]`
+    held = []  # the four above as they stood when each open substitution began
     dollar = -2  # where the last unescaped $ stood
     i, n = 0, len(cmd)
 
@@ -647,6 +652,7 @@ def ungroup(cmd: str):
             end_word(i)
             if substitution:
                 stack.append(["sub", i, False])
+                held.append((ended, shut, lead, test))
             elif at_cmd:
                 stack.append(["(", i, stage_blank])
             else:
@@ -662,6 +668,10 @@ def ungroup(cmd: str):
             # A command can follow a closing bracket: the body of a function after `name()`, or the commands
             # of a case branch after its pattern. Not after a substitution, which is part of a word.
             at_cmd, stage_blank = kind != "sub", False
+            if kind == "sub" and held:
+                # The words inside a substitution say nothing about what follows it: a `fi` in there ends no
+                # condition out here, and a condition that ended before it has still ended.
+                ended, shut, lead, test = held.pop()
         elif c in "<>":
             # Digits just before a redirect are its file descriptor, not a word.
             if word.isdigit():
@@ -723,8 +733,11 @@ def exec_redirects(stage: str) -> bool:
         # and may be quoted again inside it, so any exec in the text counts.
         parts = [b for a in args for b in re.split(r"[<>&;()]", a)]
         named = "exec" in re.sub(r"['\"\\]", "", stage) if quoted else "exec" in [b.rsplit("/", 1)[-1] for b in parts]
+        # A command word that is an expansion may be exec too: `e=exec; $e >&2`.
+        w = [a for a in (words(stage) or []) if a not in ("command", "builtin")]
+        named = named or bool(w and w[0][:1] in ("$", "`")) or (quoted and bool(re.search(r"[$`]", stage)))
     except ValueError:
-        named, quoted = "exec" in stage, "eval" in stage or "trap" in stage
+        named, quoted = True, "eval" in stage or "trap" in stage
     # eval and trap run their arguments in this shell, so there a quoted redirect is a redirect all the same.
     return named and bool(re.search(r"[<>]", stage if quoted else masked(stage)))
 
@@ -773,6 +786,11 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             if not w:
                 continue
             prog = w[0].rsplit("/", 1)[-1]
+            # eval runs its arguments as commands, and trap runs its action later in this same shell, where no
+            # redirect written here need still hold.
+            if prog == "eval" or (prog == "trap" and len([a for a in w[1:] if a != "--"]) > 1):
+                text = " ".join(w[1:]) if prog == "eval" else [a for a in w[1:] if a != "--"][0]
+                check_commands(text, safe and prog == "eval", hashed and prog == "eval", depth + 1)
             # Environment dumps.
             if prog in ("env", "printenv"):
                 operands = [a for a in w[1:] if not a.startswith("-")]

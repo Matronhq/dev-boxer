@@ -708,6 +708,7 @@ def ungroup(cmd: str):
     test = False  # inside `[[ ]]`
     held = []  # the four above as they stood when each open substitution began
     last_at_cmd = False  # the last word read was written as the command
+    cased = was_cased = 0  # how far into `case WORD in` the words read so far are: 1 case, 2 the word, 3 in
     dollar = -2  # where the last unescaped $ stood
     i, n = 0, len(cmd)
 
@@ -716,7 +717,7 @@ def ungroup(cmd: str):
             spans.append((start, end, cmd[start + 1:end - 1], begins_stage))
 
     def end_word(pos):
-        nonlocal word, at_cmd, stage_blank, target, before, lead, shut, ended, test, last_at_cmd
+        nonlocal word, at_cmd, stage_blank, target, before, lead, shut, ended, test, last_at_cmd, cased, was_cased
         if not word:
             return
         if target:
@@ -735,7 +736,11 @@ def ungroup(cmd: str):
             # was a condition (`if { true; } then`): as arguments they are plain words, `cat if { .env; }`.
             # ... or after a condition that has just ended: `if [[ x ]] then`, `if if a; then b; fi then`.
             keyword = word in COMMAND_WORDS and (word_at_cmd or shut or ended)
-            ended = (word in ("fi", "done", "esac") and word_at_cmd) or (word == "]]" and test)
+            # An empty case, `case x in esac`, ends on an esac that follows its `in` directly.
+            cased = {0: 1 if word == "case" and word_at_cmd else 0, 1: 2, 2: 3 if word == "in" else 0, 3: 0}[cased]
+            ended = ((word in ("fi", "done", "esac") and word_at_cmd) or (word == "]]" and test)
+                     or (word == "esac" and was_cased == 3))
+            was_cased = cased
             test = (test or (word == "[[" and word_at_cmd)) and word != "]]"
             at_cmd = (keyword or (word == "-p" and lead == "time") or lead in ("function", "coproc")
                       or (word == "coproc" and word_at_cmd))

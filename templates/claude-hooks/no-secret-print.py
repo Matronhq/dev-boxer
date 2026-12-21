@@ -260,7 +260,10 @@ def words(stage: str):
     while w:
         head = w[0].rsplit("/", 1)[-1]
         if NAME.match(w[0]):
-            w = w[1:]
+            # The value may run on over spaces inside brackets, `x=$(( 1 + 2 ))`: it ends where they balance.
+            open_, w = w[0].count("(") - w[0].count(")"), w[1:]
+            while open_ > 0 and w:
+                open_, w = open_ + w[0].count("(") - w[0].count(")"), w[1:]
             continue
         if head not in WRAPPERS:
             break
@@ -706,6 +709,7 @@ BUDGET = [5000]  # groups checked for one command, over all readings: a bound on
 
 
 DISTRUST = [False]  # see check
+REBINDS = [False]  # some stage of the command may re-point stdout with exec
 
 
 def check(cmd: str) -> None:
@@ -714,8 +718,12 @@ def check(cmd: str) -> None:
     for text in dict.fromkeys(join_continuations(cmd, how) for how in ("drop", "keep", "none", "split")):
         # A function that re-points stdout with exec does so for whoever calls it, wherever it was defined. Which
         # calls reach which function is not followed: with both in the command, no group's own output is trusted.
-        DISTRUST[0] = bool(re.search(r"\bfunction\b|\(\s*\)", text)) and "exec" in re.sub(r"['\"\\]", "", text)
+        # That is known only once the command has been read, so such a command is read a second time.
+        DISTRUST[0] = REBINDS[0] = False
         check_commands(text, False, False)
+        if REBINDS[0] and re.search(r"\bfunction\b|\(\s*\)", text):
+            DISTRUST[0] = True
+            check_commands(text, False, False)
 
 
 def exec_redirects(stage: str) -> bool:
@@ -735,7 +743,10 @@ def exec_redirects(stage: str) -> bool:
         named = "exec" in re.sub(r"['\"\\]", "", stage) if quoted else "exec" in [b.rsplit("/", 1)[-1] for b in parts]
         # A command word that is an expansion may be exec too: `e=exec; $e >&2`.
         # A command word with an expansion anywhere in it may spell exec too: `e=exec; $e >&2`, `ex$c >&2`.
-        w = [a for a in (words(stage) or []) if a not in ("command", "builtin")]
+        # What may stand before it: `command`, `builtin`, an assignment words() leaves in (`x+=1`, `a[0]=1`)
+        # and a redirect to a named descriptor (`{fd}>file`).
+        w = [a for a in (words(stage) or [])
+             if a not in ("command", "builtin") and not re.match(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=|\{\w+\}[<>]", a)]
         named = named or bool(w and re.search(r"[$`]", w[0]))
         # Under eval or trap an expansion may hold the exec and its redirect both.
         if quoted and re.search(r"[$`]", stage):
@@ -772,6 +783,7 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
         if any(exec_redirects(st) for st in pipe):
             inherit_safe = inherit_hashed = False
             rebound = True
+            REBINDS[0] = True
         for idx, st in enumerate(pipe):
             fate, hash_fate = output_fate(pipe, idx), output_fate(pipe, idx, HASH_SINK_STAGE)
             safe = fate == "safe" or (fate == "through" and inherit_safe)

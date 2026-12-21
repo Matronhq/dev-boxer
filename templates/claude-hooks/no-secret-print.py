@@ -209,6 +209,11 @@ def pattern_end(spelt: str) -> int:
     return at
 
 
+def opens(text: str, i: int) -> bool:
+    """The `$` at text[i] opens a `$( )` or a `${ }`. After `$$`, the process number, a brace is plain text."""
+    return text[i] == "$" and (text[i + 1:i + 2] == "(" or (text[i + 1:i + 2] == "{" and expands(text, i + 1)))
+
+
 def skip_substitution(text: str, i: int, quoted: bool, depth: int = 0) -> int:
     """The index just past the substitution whose opening `(`, `{` or backtick is at text[i]; the end of the text
     if nothing closes it. Each `$( )` inside starts quoting afresh, as in the shell, and a `${ }` keeps the
@@ -238,13 +243,13 @@ def skip_substitution(text: str, i: int, quoted: bool, depth: int = 0) -> int:
             while i < n and text[i] != '"':
                 if text[i] == "\\":
                     i += 2
-                elif text[i] == "`" or (text[i] == "$" and text[i + 1:i + 2] in ("(", "{")):
+                elif text[i] == "`" or opens(text, i):
                     i = skip_substitution(text, i if text[i] == "`" else i + 1, True, depth + 1)
                 else:
                     i += 1
             i += 1
             continue
-        if c == "`" or (c == "$" and text[i + 1:i + 2] in ("(", "{")):
+        if c == "`" or opens(text, i):
             i = skip_substitution(text, i if c == "`" else i + 1, plain, depth + 1)
             continue
         if c == "(" and opener == "(":
@@ -272,8 +277,7 @@ def fold_substitutions(stage: str) -> str:
             continue
         if q == "'":
             q = None if c == "'" else q
-        elif c == "`" or (c == "$" and stage[i + 1:i + 2] == "(") or (
-                c == "$" and stage[i + 1:i + 2] == "{" and expands(stage, i + 1)):
+        elif c == "`" or opens(stage, i):
             i = skip_substitution(stage, i if c == "`" else i + 1, q == '"')
             out.append("$__sub__")
             continue

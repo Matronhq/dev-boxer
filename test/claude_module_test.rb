@@ -379,6 +379,7 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "trap 'exec >/dev/tty' DEBUG; { env; } > out.txt", "trap 'exec >/dev/tty' USR1; { kill -USR1 $$; env; } > out.txt",
      "x=${y:-$(echo \"}\")} env", "x=${y:-$(echo '}' \")\")} cat .env", "x=\"${y:-it's}\" env",
      "x=\"${y:-$(echo \"a'b\")}\" cat .env", "x=$(echo \"$(echo \")\")\") env", "x=${y:-`echo \\}`} env",
+     "x=$(echo $${) env", "x=\"$(echo $${)\" cat .env", "x=${y:-$${} env",
      "{ trap 'exec >&2' DEBUG; env; } > out.txt", "{ trap 'eval \"exec >&2\"' DEBUG; : ; cat .env; } > out.txt"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end

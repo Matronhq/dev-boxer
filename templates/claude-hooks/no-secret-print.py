@@ -209,6 +209,54 @@ def pattern_end(spelt: str) -> int:
     return at
 
 
+def skip_substitution(text: str, i: int, quoted: bool, depth: int = 0) -> int:
+    """The index just past the substitution whose opening `(`, `{` or backtick is at text[i]; the end of the text
+    if nothing closes it. Each `$( )` inside starts quoting afresh, as in the shell, and a `${ }` keeps the
+    quoting it was written in: inside double quotes a single quote in it is a plain character."""
+    if depth > MAX_DEPTH:
+        deny("This command nests substitutions too deeply to be checked for printed secrets. Flatten it.")
+    opener, n = text[i], len(text)
+    if opener == "`":
+        i += 1
+        while i < n and text[i] != "`":
+            i += 2 if text[i] == "\\" else 1
+        return min(i + 1, n)
+    closer, level, plain = {"(": ")", "{": "}"}[opener], 1, quoted and opener == "{"
+    i += 1
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'" and not plain:
+            end = text.find("'", i + 1)
+            i = n if end < 0 else end + 1
+            continue
+        if c == '"':
+            # A double-quoted string: it ends at the next quote that is not inside a substitution of its own.
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == "`" or (text[i] == "$" and text[i + 1:i + 2] in ("(", "{")):
+                    i = skip_substitution(text, i if text[i] == "`" else i + 1, True, depth + 1)
+                else:
+                    i += 1
+            i += 1
+            continue
+        if c == "`" or (c == "$" and text[i + 1:i + 2] in ("(", "{")):
+            i = skip_substitution(text, i if c == "`" else i + 1, plain, depth + 1)
+            continue
+        if c == "(" and opener == "(":
+            level += 1
+        elif c == closer:
+            level -= 1
+            if not level:
+                return i + 1
+        i += 1
+    return n
+
+
 def fold_substitutions(stage: str) -> str:
     """The stage with each `$( )`, `${ }` and backtick substitution replaced by one plain word, `$__sub__`.
 
@@ -226,7 +274,7 @@ def fold_substitutions(stage: str) -> str:
             q = None if c == "'" else q
         elif c == "`" or (c == "$" and stage[i + 1:i + 2] == "(") or (
                 c == "$" and stage[i + 1:i + 2] == "{" and expands(stage, i + 1)):
-            i = skip_balanced(stage, i if c == "`" else i + 1)
+            i = skip_substitution(stage, i if c == "`" else i + 1, q == '"')
             out.append("$__sub__")
             continue
         elif q:

@@ -787,7 +787,8 @@ def ungroup(cmd: str):
             # A command can follow a closing bracket: the body of a function after `name()`, or the commands
             # of a case branch after its pattern. Not after a substitution, which is part of a word.
             # Nor after an extended glob, `@(x)`, which is part of a word as well.
-            glob = kind == "other" and start > 0 and cmd[start - 1] in "@?*+!"
+            # Empty brackets are a function definition, whose name may end in one of these characters.
+            glob = kind == "other" and start > 0 and cmd[start - 1] in "@?*+!" and bool(cmd[start + 1:i].strip())
             at_cmd, stage_blank = kind != "sub" and not glob, False
             if kind == "sub" and held:
                 # The words inside a substitution say nothing about what follows it: a `fi` in there ends no

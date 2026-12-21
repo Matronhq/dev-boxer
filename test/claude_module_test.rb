@@ -392,10 +392,11 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "if case ${x:-a b} in esac then { env; } fi", "if case $(case y in esac) in esac then { env; } fi",
      "if case <(true) in esac then { env; } fi", "if case >(true)x in esac then { cat .env; } fi",
      "if case <(true)in in esac then { env; } fi", "if case $(true)in in esac then { cat .env; } fi",
+     "cat<.env", "ls;cat<.env", "X=1 cat<.env", "cat<.env>/dev/tty", "env>/dev/tty", "cat .env>out.txt>/dev/tty",
      "{ trap 'exec >&2' DEBUG; env; } > out.txt", "{ trap 'eval \"exec >&2\"' DEBUG; : ; cat .env; } > out.txt"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
-    ["echo do env", "{ env; exec >&2; echo \"while\"; } > out.txt", "x=${x:-(} ls", "x=$(( 1 )) ls", "f() { echo \"$1\" > note.txt; }; { f a; env; } > out.txt", "trap - EXIT", "trap 'rm -f tmp.txt' EXIT", "eval 'env > out.txt'", "{ echo $x > note.txt; env; } > out.txt",
+    ["echo do env", "cat<<.env", "env>out.txt", "cat .env>out.txt", "cat<.env>out.txt", "cat .env 2>&1>out.txt", "ls 'a<.env'", "{ env; exec >&2; echo \"while\"; } > out.txt", "x=${x:-(} ls", "x=$(( 1 )) ls", "f() { echo \"$1\" > note.txt; }; { f a; env; } > out.txt", "trap - EXIT", "trap 'rm -f tmp.txt' EXIT", "eval 'env > out.txt'", "{ echo $x > note.txt; env; } > out.txt",
      "cat $(echo fi) then { ls; }", "'do' ls", "if true; then env > out.txt; fi", "while read -r line; do echo \"$line\"; done < list.txt",
      "case $x in a) ls;; esac", "for f in *.rb; do wc -l \"$f\"; done"].each do |command|
       assert_nil secret_decision(command), command

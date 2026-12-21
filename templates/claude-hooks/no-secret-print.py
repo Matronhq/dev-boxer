@@ -262,6 +262,25 @@ def skip_substitution(text: str, i: int, quoted: bool, depth: int = 0) -> int:
     return n
 
 
+def part_redirects(stage: str) -> str:
+    """The stage with a space put before each redirect written straight after a word, `cat<file`, so that the
+    word and the redirect are read apart as the shell reads them. Only operators written unquoted count. Digits
+    that are a whole word are the redirect's descriptor and stay with it, as does a `{name}`; a here-document
+    or here-string (`<<`, `<<<`) is left as written, since what follows it is text, not a file."""
+    shape, out, last = masked(stage), [], 0
+    for m in re.finditer(r"&?[<>]+", shape):
+        at = m.start()
+        if m.group().lstrip("&").startswith("<<") or at == 0 or shape[at - 1] in " \t\r\n":
+            continue
+        word = re.search(r"[^ \t\r\n]*$", shape[:at]).group()
+        if word.isdigit() or re.fullmatch(r"\{[A-Za-z_][A-Za-z0-9_]*\}", word):
+            continue
+        out.append(stage[last:at] + " ")
+        last = at
+    out.append(stage[last:])
+    return "".join(out)
+
+
 def fold_substitutions(stage: str) -> str:
     """The stage with each `$( )`, `${ }` and backtick substitution replaced by one plain word, `$__sub__`.
 
@@ -918,7 +937,7 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
         if seg is None:  # the start of a reading
             inherit_safe, inherit_hashed = outer_safe, outer_hashed
             continue
-        pipe = stages(seg)
+        pipe = [part_redirects(st) for st in stages(seg)]
         # `exec` with a redirect and no command re-points stdout for everything after it here, so where the
         # group's own output goes no longer says where these commands print.
         if any(exec_redirects(st) for st in pipe):

@@ -734,8 +734,12 @@ def exec_redirects(stage: str) -> bool:
         parts = [b for a in args for b in re.split(r"[<>&;()]", a)]
         named = "exec" in re.sub(r"['\"\\]", "", stage) if quoted else "exec" in [b.rsplit("/", 1)[-1] for b in parts]
         # A command word that is an expansion may be exec too: `e=exec; $e >&2`.
+        # A command word with an expansion anywhere in it may spell exec too: `e=exec; $e >&2`, `ex$c >&2`.
         w = [a for a in (words(stage) or []) if a not in ("command", "builtin")]
-        named = named or bool(w and w[0][:1] in ("$", "`")) or (quoted and bool(re.search(r"[$`]", stage)))
+        named = named or bool(w and re.search(r"[$`]", w[0]))
+        # Under eval or trap an expansion may hold the exec and its redirect both.
+        if quoted and re.search(r"[$`]", stage):
+            return True
     except ValueError:
         named, quoted = True, "eval" in stage or "trap" in stage
     # eval and trap run their arguments in this shell, so there a quoted redirect is a redirect all the same.
@@ -788,8 +792,9 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             prog = w[0].rsplit("/", 1)[-1]
             # eval runs its arguments as commands, and trap runs its action later in this same shell, where no
             # redirect written here need still hold.
-            if prog == "eval" or (prog == "trap" and len([a for a in w[1:] if a != "--"]) > 1):
-                text = " ".join(w[1:]) if prog == "eval" else [a for a in w[1:] if a != "--"][0]
+            given = w[2:] if w[1:2] == ["--"] else w[1:]  # the shell takes a leading -- for itself
+            if (prog == "eval" and given) or (prog == "trap" and len(given) > 1):
+                text = " ".join(given) if prog == "eval" else given[0]
                 check_commands(text, safe and prog == "eval", hashed and prog == "eval", depth + 1)
             # Environment dumps.
             if prog in ("env", "printenv"):

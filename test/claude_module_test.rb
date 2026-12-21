@@ -371,6 +371,8 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "{ eval 'while :; do env; exec >&2; done'; } > out.txt",
      "x=$${ env", "x=$${ cat .env", "case x in $${x) env;; esac", "cat .env > out.txt $${ > /dev/tty",
      "cat .env > /dev/tty \\$${x:->out.txt}",
+     "x=`#(` cat .env", "x=`echo a (` env", "cat .env >out.txt x\\ {fd}>&2", "cat .env >out.txt 'x '{fd}>&2",
+     "{ eval 'ex[e]c >&2'; env; } > out.txt", "{ eval 'e?ec >&2'; cat .env; } | sha256sum",
      "{ trap 'exec >&2' DEBUG; env; } > out.txt", "{ trap 'eval \"exec >&2\"' DEBUG; : ; cat .env; } > out.txt"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end

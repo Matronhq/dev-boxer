@@ -277,16 +277,21 @@ def words(stage: str):
             # Inside `${ }` a bracket is text, and the value runs on until the brace closes.
             marks = spelt[len(spelt) - len(w):]
             open_ = braces = 0
+            ticks = False  # inside backticks, where a bracket belongs to the substitution
             while w:
                 for k, c in enumerate(marks[0]):
-                    if c == "{" and expands(marks[0], k):
+                    if c == "`":
+                        ticks = not ticks
+                    elif ticks:
+                        continue
+                    elif c == "{" and expands(marks[0], k):
                         braces += 1
                     elif c == "}" and braces:
                         braces -= 1
                     elif not braces:
                         open_ += (c == "(") - (c == ")")
                 w, marks = w[1:], marks[1:]
-                if open_ <= 0 and not braces:
+                if open_ <= 0 and not braces and not ticks:
                     break
             continue
         if head not in WRAPPERS:
@@ -372,7 +377,8 @@ def stdout_redirect(stage: str):
             if stage[i:i + 1] in (">", "|"):
                 i += 1
             # `{fd}>file` opens a new descriptor, not stdout: only as a word of its own that is a variable name.
-            named_fd = bool(re.search(r"(?:^|[ \t])\{[A-Za-z_][A-Za-z0-9_]*\}$", stage[:end]))
+            # The space before it must be one written unquoted, which the masked spelling tells.
+            named_fd = bool(re.search(r"(?:^|[ \t])\{[A-Za-z_][A-Za-z0-9_]*\}$", masked(stage)[:end]))
             if not named_fd and (fd.lstrip("0") == "1" if (fd or both) else True):  # 01> is 1>, however many zeros
                 rest = stage[i:].lstrip()
                 if rest.startswith("&"):
@@ -776,7 +782,7 @@ def exec_redirects(stage: str) -> bool:
         # So may one with a glob in it, `ex[e]c`, where a file of that name exists.
         named = named or bool(w and re.search(r"[$`*?\[]", w[0]))
         # Under eval or trap an expansion may hold the exec and its redirect both.
-        if quoted and re.search(r"[$`]", stage):
+        if quoted and re.search(r"[$`*?\[]", stage):
             return True
     except ValueError:
         named, quoted = True, "eval" in stage or "trap" in stage
@@ -834,7 +840,10 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             given = w[2:] if w[1:2] == ["--"] else w[1:]  # the shell takes a leading -- for itself
             if (prog == "eval" and given) or (prog == "trap" and len(given) > 1):
                 text = " ".join(given) if prog == "eval" else given[0]
-                check_commands(text, safe and prog == "eval", hashed and prog == "eval", depth + 1)
+                if check_commands(text, safe and prog == "eval", hashed and prog == "eval", depth + 1) and prog == "eval":
+                    # eval ran it in this shell, so stdout has moved for what follows.
+                    inherit_safe = inherit_hashed = False
+                    rebound = REBINDS[0] = True
             # Environment dumps.
             if prog in ("env", "printenv"):
                 operands = [a for a in w[1:] if not a.startswith("-")]

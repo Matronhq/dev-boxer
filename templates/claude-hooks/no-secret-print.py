@@ -786,7 +786,9 @@ def ungroup(cmd: str):
                     close(kind, start, begins_stage, i + 1)
             # A command can follow a closing bracket: the body of a function after `name()`, or the commands
             # of a case branch after its pattern. Not after a substitution, which is part of a word.
-            at_cmd, stage_blank = kind != "sub", False
+            # Nor after an extended glob, `@(x)`, which is part of a word as well.
+            glob = kind == "other" and start > 0 and cmd[start - 1] in "@?*+!"
+            at_cmd, stage_blank = kind != "sub" and not glob, False
             if kind == "sub" and held:
                 # The words inside a substitution say nothing about what follows it: a `fi` in there ends no
                 # condition out here, and a condition that ended before it has still ended.
@@ -839,7 +841,8 @@ def check(cmd: str) -> None:
         # That is known only once the command has been read, so such a command is read a second time.
         DISTRUST[0] = REBINDS[0] = False
         check_commands(text, False, False)
-        if REBINDS[0] and re.search(r"\bfunction\b|\(\s*\)|\btrap\b", text):
+        # The words that tell are looked for with quotes and backslashes taken out, as exec itself is.
+        if REBINDS[0] and re.search(r"\bfunction\b|\(\s*\)|\btrap\b|\beval\b", re.sub(r"['\"\\]", "", text)):
             DISTRUST[0] = True
             check_commands(text, False, False)
 
@@ -933,7 +936,8 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             # Environment dumps.
             if prog in ("env", "printenv"):
                 operands = [a for a in w[1:] if not a.startswith("-")]
-                if (not operands or any(SECRETISH.search(a) for a in operands)) and not safe:
+                # An operand that is a substitution may name a secret: its text is not read here.
+                if (not operands or any(SECRETISH.search(a) or "$__sub__" in a for a in operands)) and not safe:
                     deny("This would print environment values, which include secrets. Check a variable by "
                          "length or hash instead, e.g. `[ -n \"$NAME\" ] && echo set`, or list names only with "
                          "`env | cut -d= -f1`.")

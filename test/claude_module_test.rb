@@ -380,6 +380,10 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "x=${y:-$(echo \"}\")} env", "x=${y:-$(echo '}' \")\")} cat .env", "x=\"${y:-it's}\" env",
      "x=\"${y:-$(echo \"a'b\")}\" cat .env", "x=$(echo \"$(echo \")\")\") env", "x=${y:-`echo \\}`} env",
      "x=$(echo $${) env", "x=\"$(echo $${)\" cat .env", "x=${y:-$${} env",
+     "printenv ${name:-API_KEY}", "printenv \"$(printf API_KEY)\"", "cat @(x) coproc { .env @(y) }",
+     "cat @(x) if { .env; }", "case x in (a) { env; };; esac", "case x in @(a)) { env; };; esac",
+     "{ eval 'f''(''){ exec >/dev/tty; }'; } > out.txt; { f; env; } > out.txt",
+     "{ e''val 'fu''nction f { exec >/dev/tty; }'; } > out.txt; { f; env; } > out.txt",
      "{ trap 'exec >&2' DEBUG; env; } > out.txt", "{ trap 'eval \"exec >&2\"' DEBUG; : ; cat .env; } > out.txt"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end

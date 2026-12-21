@@ -219,9 +219,9 @@ def words(stage: str):
     for a, m, r in zip(w, shape, written):
         if skip:
             skip = False
-        elif re.fullmatch(r"(?:\d*|&|\{\w+\})(?:>>?|<<?<?|<>)[&|]?", m):
+        elif re.fullmatch(r"(?:\d*|&|\{[A-Za-z_]\w*\})(?:>>?|<<?<?|<>)[&|]?", m):
             skip = True
-        elif not re.match(r"^(?:\d*|&|\{\w+\})[<>]", m):
+        elif not re.match(r"^(?:\d*|&|\{[A-Za-z_]\w*\})[<>]", m):
             kept.append(a)
             spelt.append(m if lined_up else a)
             raw.append(r)
@@ -351,7 +351,8 @@ def stdout_redirect(stage: str):
             i += 1
             if stage[i:i + 1] in (">", "|"):
                 i += 1
-            named_fd = bool(re.search(r"\{\w+\}$", stage[:end]))  # `{fd}>file` opens a new descriptor, not stdout
+            # `{fd}>file` opens a new descriptor, not stdout: only as a word of its own that is a variable name.
+            named_fd = bool(re.search(r"(?:^|[ \t])\{[A-Za-z_]\w*\}$", stage[:end]))
             if not named_fd and (fd.lstrip("0") == "1" if (fd or both) else True):  # 01> is 1>, however many zeros
                 rest = stage[i:].lstrip()
                 if rest.startswith("&"):

@@ -176,6 +176,9 @@ def expands(text: str, at: int) -> bool:
     """The `{` at this place opens a `${ }` expansion: a `$` stands before it that is not the second of `$$`,
     the shell's own process number, after which a brace is plain text."""
     dollars = len(text[:at]) - len(text[:at].rstrip("$"))
+    lead = text[:at - dollars]
+    if (len(lead) - len(lead.rstrip("\\"))) % 2:
+        dollars -= 1  # the first of them is escaped, a plain character
     return dollars % 2 == 1
 
 

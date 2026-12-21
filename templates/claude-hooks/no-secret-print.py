@@ -378,7 +378,9 @@ def stdout_redirect(stage: str):
                 i += 1
             # `{fd}>file` opens a new descriptor, not stdout: only as a word of its own that is a variable name.
             # The space before it must be one written unquoted, which the masked spelling tells.
-            named_fd = bool(re.search(r"(?:^|[ \t])\{[A-Za-z_][A-Za-z0-9_]*\}$", masked(stage)[:end]))
+            # The name itself must be written plainly: `{fd""}` and `{f\d}` are ordinary words.
+            token = re.search(r"(?:^|[ \t])(\{[A-Za-z_][A-Za-z0-9_]*\})$", masked(stage)[:end])
+            named_fd = bool(token) and stage[token.start(1):end] == token.group(1)
             if not named_fd and (fd.lstrip("0") == "1" if (fd or both) else True):  # 01> is 1>, however many zeros
                 rest = stage[i:].lstrip()
                 if rest.startswith("&"):

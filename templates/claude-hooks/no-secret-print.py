@@ -706,7 +706,7 @@ def ungroup(cmd: str):
     shut = False  # a `}` has just closed a group
     ended = False  # the word before ended a compound command: `fi`, `done`, `esac`, or the `]]` of a test
     test = False  # inside `[[ ]]`
-    held = []  # the four above as they stood when each open substitution began
+    held = []  # the state above and below as it stood when each open substitution began
     last_at_cmd = False  # the last word read was written as the command
     cased = was_cased = 0  # how far into `case WORD in` the words read so far are: 1 case, 2 the word, 3 in
     dollar = -2  # where the last unescaped $ stood
@@ -737,7 +737,8 @@ def ungroup(cmd: str):
             # ... or after a condition that has just ended: `if [[ x ]] then`, `if if a; then b; fi then`.
             keyword = word in COMMAND_WORDS and (word_at_cmd or shut or ended)
             # An empty case, `case x in esac`, ends on an esac that follows its `in` directly.
-            cased = {0: 1 if word == "case" and word_at_cmd else 0, 1: 2, 2: 3 if word == "in" else 0, 3: 0}[cased]
+            # The word may be read in several pieces, where it holds a substitution or a space inside one.
+            cased = {0: 1 if word == "case" and word_at_cmd else 0, 1: 2, 2: 3 if word == "in" else 2, 3: 0}[cased]
             ended = ((word in ("fi", "done", "esac") and word_at_cmd) or (word == "]]" and test)
                      or (word == "esac" and was_cased == 3))
             was_cased = cased
@@ -778,7 +779,7 @@ def ungroup(cmd: str):
             named_cmd = last_at_cmd  # the word these brackets follow was written as the command
             if substitution:
                 stack.append(["sub", i, False])
-                held.append((ended, shut, lead, test))
+                held.append((ended, shut, lead, test, cased, was_cased))
             elif at_cmd:
                 stack.append(["(", i, stage_blank])
             else:
@@ -804,7 +805,7 @@ def ungroup(cmd: str):
             if kind == "sub" and held:
                 # The words inside a substitution say nothing about what follows it: a `fi` in there ends no
                 # condition out here, and a condition that ended before it has still ended.
-                ended, shut, lead, test = held.pop()
+                ended, shut, lead, test, cased, was_cased = held.pop()
         elif c in "<>":
             # Digits just before a redirect are its file descriptor, not a word.
             if word.isdigit():

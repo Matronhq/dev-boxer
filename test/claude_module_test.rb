@@ -388,6 +388,8 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "cat @() { .env; }", "cat x@() { .env; }", "cat x () { .env; }", "f () { env; }; f", "function f () { env; }",
      "if case x in esac then { env; } fi", "while case x in esac do { env; break; } done",
      "cat case x in esac then { .env; }",
+     "if case $(echo a b) in esac then { env; } fi", "if case x$(echo a b)y in esac then { cat .env; } fi",
+     "if case ${x:-a b} in esac then { env; } fi", "if case $(case y in esac) in esac then { env; } fi",
      "{ trap 'exec >&2' DEBUG; env; } > out.txt", "{ trap 'eval \"exec >&2\"' DEBUG; : ; cat .env; } > out.txt"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end

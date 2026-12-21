@@ -581,6 +581,8 @@ def ungroup(cmd: str):
     before = ""  # the word before the one being read
     lead = ""  # the word before, when it was a keyword, `function` or `coproc` written as the command
     shut = False  # a `}` has just closed a group
+    ended = False  # the word before ended a compound command: `fi`, `done`, `esac`, or the `]]` of a test
+    test = False  # inside `[[ ]]`
     dollar = -2  # where the last unescaped $ stood
     i, n = 0, len(cmd)
 
@@ -589,7 +591,7 @@ def ungroup(cmd: str):
             spans.append((start, end, cmd[start + 1:end - 1], begins_stage))
 
     def end_word(pos):
-        nonlocal word, at_cmd, stage_blank, target, before, lead, shut
+        nonlocal word, at_cmd, stage_blank, target, before, lead, shut, ended, test
         if not word:
             return
         if target:
@@ -606,7 +608,10 @@ def ungroup(cmd: str):
             # A command follows a keyword, `time -p`, the name in `function name`, and `coproc` with or without
             # a name. Only where these are themselves written as the command, or straight after a group that
             # was a condition (`if { true; } then`): as arguments they are plain words, `cat if { .env; }`.
-            keyword = word in COMMAND_WORDS and (word_at_cmd or shut)
+            # ... or after a condition that has just ended: `if [[ x ]] then`, `if if a; then b; fi then`.
+            keyword = word in COMMAND_WORDS and (word_at_cmd or shut or ended)
+            ended = (word in ("fi", "done", "esac") and word_at_cmd) or (word == "]]" and test)
+            test = (test or (word == "[[" and word_at_cmd)) and word != "]]"
             at_cmd = (keyword or (word == "-p" and lead == "time") or lead in ("function", "coproc")
                       or (word == "coproc" and word_at_cmd))
             lead = word if keyword or (word in ("function", "coproc") and word_at_cmd) else ""

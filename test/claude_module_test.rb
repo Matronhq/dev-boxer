@@ -302,6 +302,141 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_equal "deny", secret_decision("cat .env > out.txt 000001> /dev/tty")
     assert_equal "deny", secret_decision("cat .env > out.txt \u00b2> /dev/tty; env")
     assert_equal "deny", secret_decision("printenv '>'\fx API_KEY")
+    # exec with a redirect re-points stdout for the rest of the group, whatever the group's own redirect says.
+    assert_equal "deny", secret_decision("{ exec >&2; env; } > out.txt")
+    assert_equal "deny", secret_decision("( exec 1>/dev/tty; cat .env ) | sha256sum")
+    ["{ exec>&2; env; } > out.txt", "{ >&2 exec; env; } > out.txt", "{ command exec >&2; env; } > out.txt",
+     "{ builtin exec >&2; env; } > out.txt", "{ 'exec' >&2; env; } > out.txt", "{ x=1 exec >&2; env; } > out.txt",
+     "{ if true; then exec >&2; fi; env; } > out.txt"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # A `{ }` group inside runs in the same shell, so its exec counts for what follows; a subshell's does not.
+    assert_equal "deny", secret_decision("{ { exec >&2; }; env; } > out.txt")
+    # Two groups in one stage: the first re-points stdout for the second.
+    assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; true; } fi; } > out.txt")
+    assert_nil secret_decision("{ if ( exec >&2; ) then { env; true; } fi; } > out.txt")
+    # A later group in the same stage is refused whatever redirect follows it: the safe side.
+    assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; } > vars.txt; fi; } > out.txt")
+    assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; } fi > vars.txt; { env; } > /dev/tty; } > out.txt")
+    assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; } fi > vars.txt; } > out.txt")
+    assert_equal "deny", secret_decision("{ if { exec >&2; } then { env; } > /dev/tty; fi; } > out.txt")
+    # A loop body or a function runs again after its exec has re-pointed stdout.
+    ["{ while true; do :; env; exec >&2; done; } > out.txt", "{ for i in 1 2; do env; exec >&2; done; } > out.txt",
+     "{ while true; do env; { exec >&2; }; done; } > out.txt", "{ f() { env; exec >&2; }; f; f; } > out.txt"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    assert_nil secret_decision("{ env; exec >&2; } > out.txt")
+    assert_nil secret_decision("{ echo 'do not exec this' > note.txt; env; } > out.txt")
+    assert_nil secret_decision("f() { ls; }; { f; env; } > out.txt")
+    assert_nil secret_decision("f() { exec >&2; }; f; env > out.txt")
+    assert_nil secret_decision("{ while true; do (exec >&2); env; done; } > out.txt")
+    # The command after a shell keyword or a case pattern is read as a command.
+    ["while true; do env; done", "if true; then env; fi", "! env", "for i in 1; do cat .env; done", "if env; then :; fi",
+     "until env; do :; done", "if true; then :; else env; fi", "if false; then :; elif env; then :; fi", "coproc env",
+     "case $x in a) env;; esac", "case $x in a) ls;; b) cat .env;; esac", "case $x in a | b) env;; esac",
+     "if true; then if true; then env; fi; fi", "while true; do ! env; done",
+     "case $x in a)env;; esac", "case $x in a) ls;; b)cat .env;; esac", "case $x in a|b)env;; esac",
+     "coproc { env > /dev/tty; }", "coproc worker { env > /dev/tty; }", "coproc (env > /dev/tty)",
+     "coproc worker { cat .env >&2; }", "case $x in \"a)b\" ) env;; esac", "case $x in 'a)'b ) cat .env;; esac",
+     "case $x in a\\)b) env;; esac", "cat coproc { .env; }", "cat coproc x { .env; }",
+     "case x in x)! env;; esac", "case x in x)if env; then :; fi;; esac", "if (true) then env; fi",
+     "while { true; } do cat .env; done", "{ if { exec >&2; } then env; fi; } > out.txt",
+     "{ eval 'exec >&2'; env; } > out.txt", "{ eval e'xec' '>&2'; env; } > out.txt",
+     "{ eval \"'exec' >&2\"; env; } > out.txt", "x=$(true)foo env", "x=$(true)foo cat .env",
+     "cat if coproc { .env if }", "cat if { .env; }", "cat function x { .env; }", "cat time -p { .env; }",
+     "if { true; } then { env; } fi", "case $x in (a) env;; esac",
+     "case $x in @(a) ) env;; esac", "case $x in a) ls;; @(b) ) cat .env;; esac", "case $x in a | b ) env;; esac",
+     "case $x in @(a)) env;; esac", "case $x in a) ls;; +(b))cat .env;; esac",
+     "x=${x:-)foo} env", "x=${x:-)foo} cat .env", "{ exec >&2\n\u0000\nenv; } > out.txt",
+     "f() { exec >&2; }; { f; env; } > out.txt", "function f { exec >&2; }; { f; cat .env; } | sha256sum",
+     "case x in x)A='v)z' env;; esac", "case x in x)A='v)z' cat .env;; esac", "case x in 'x)'y)'e'nv;; esac",
+     "if [[ x ]] then { env; } fi", "if if true; then true; fi then { env; } fi", "cat fi then { .env; }",
+     "while while true; do true; done do { cat .env; } done", "if case x in x) true;; esac then { env; } fi",
+     "cat ]] then { .env; }", "if (( 1 )) then { env; } fi",
+     "x=`#)foo` env", "x=`#)foo` cat .env", "trap env DEBUG; true", "trap env EXIT; true", "trap -- 'cat .env' EXIT",
+     "{ trap env EXIT; } > out.txt", "eval env", "eval 'cat .env'", "e=exec; { $e >&2; env; } > out.txt",
+     "e=exec; { command $e >&2; env; } > out.txt", "{ eval '$e >&2'; env; } > out.txt",
+     "eval -- env", "eval -- 'cat .env'", "{ eval \"$r\"; env; } > out.txt", "{ trap \"$r\" DEBUG; env; } > out.txt",
+     "c=c; { exe$c >&2; env; } > out.txt", "{ ex${c} >&2; cat .env; } | sha256sum",
+     "x=$(( 1 )) env", "case x in a) x=$(( 1 )) env;; esac", "x=$((1)) env", "x=$(echo a b) cat .env",
+     "x=$(( (1 + 2) * 3 )) y=2 env", "c=c; f() { exe$c >&2; }; { f; env; } > out.txt",
+     "e=exec; { x+=1 $e >&2; env; } > out.txt", "e=exec; { a[0]=1 $e >&2; env; } > out.txt",
+     "e=exec; { {fd}>/dev/null $e >&2; env; } > out.txt",
+     "x='(' env", "x=$(echo '(') cat .env", "x=\\( env", "x+=1 env", "a[0]=1 cat .env", "{fd}>/dev/null env",
+     "e=exec; { x+=$(echo hi there) $e >&2; env; } > out.txt", "e=exec; { a[0]=$(( 1 + 2 )) $e >&2; env; } > out.txt",
+     "cat .env > out.txt ${fd}>/dev/tty", "cat .env > out.txt >{fd}>/dev/tty", "cat .env > out.txt {1}>/dev/tty",
+     "cat .env > out.txt \\{fd}>/dev/tty", "cat .env > out.txt x{fd}>/dev/tty",
+     "x=${x:-(} env", "x=${x:-a b} cat .env", "x=${x:-)} y=$(( 1 + 2 )) env", "cat .env >out.txt {f\u00e9}>&2",
+     "{ ex[e]c >&2; env; } > out.txt", "{ e?ec >&2; cat .env; } | sha256sum", "{ command ex* >&2; env; } > out.txt",
+     "{ eval 'while :; do env; exec >&2; done'; } > out.txt",
+     "x=$${ env", "x=$${ cat .env", "case x in $${x) env;; esac", "cat .env > out.txt $${ > /dev/tty",
+     "cat .env > /dev/tty \\$${x:->out.txt}",
+     "x=`#(` cat .env", "x=`echo a (` env", "cat .env >out.txt x\\ {fd}>&2", "cat .env >out.txt 'x '{fd}>&2",
+     "{ eval 'ex[e]c >&2'; env; } > out.txt", "{ eval 'e?ec >&2'; cat .env; } | sha256sum",
+     "cat .env >out.txt {fd\"\"}>&2", "cat .env >out.txt {f\\d}>&2", "cat .env >out.txt {'fd'}>/dev/tty",
+     "x=\"$(echo \"(\")\" env", "x=\"$(echo \")\")\" env", "x=\"$(echo \"(\")\" cat .env",
+     "x=\"`echo \\\"(\\\"`\" env", "x=\"${y:-\"(\"}\" cat .env", "case x in \"$(echo \")\")\") env;; esac",
+     "trap 'exec >/dev/tty' DEBUG; { env; } > out.txt", "trap 'exec >/dev/tty' USR1; { kill -USR1 $$; env; } > out.txt",
+     "x=${y:-$(echo \"}\")} env", "x=${y:-$(echo '}' \")\")} cat .env", "x=\"${y:-it's}\" env",
+     "x=\"${y:-$(echo \"a'b\")}\" cat .env", "x=$(echo \"$(echo \")\")\") env", "x=${y:-`echo \\}`} env",
+     "x=$(echo $${) env", "x=\"$(echo $${)\" cat .env", "x=${y:-$${} env",
+     "printenv ${name:-API_KEY}", "printenv \"$(printf API_KEY)\"", "cat @(x) coproc { .env @(y) }",
+     "cat @(x) if { .env; }", "case x in (a) { env; };; esac", "case x in @(a)) { env; };; esac",
+     "{ eval 'f''(''){ exec >/dev/tty; }'; } > out.txt; { f; env; } > out.txt",
+     "{ e''val 'fu''nction f { exec >/dev/tty; }'; } > out.txt; { f; env; } > out.txt",
+     "f+() { env; }; f+", "g@ () { cat .env; }; g@", "h!(){ env; }",
+     "cat @() { .env; }", "cat x@() { .env; }", "cat x () { .env; }", "f () { env; }; f", "function f () { env; }",
+     "if case x in esac then { env; } fi", "while case x in esac do { env; break; } done",
+     "cat case x in esac then { .env; }",
+     "if case $(echo a b) in esac then { env; } fi", "if case x$(echo a b)y in esac then { cat .env; } fi",
+     "if case ${x:-a b} in esac then { env; } fi", "if case $(case y in esac) in esac then { env; } fi",
+     "if case <(true) in esac then { env; } fi", "if case >(true)x in esac then { cat .env; } fi",
+     "if case <(true)in in esac then { env; } fi", "if case $(true)in in esac then { cat .env; } fi",
+     "cat<.env", "ls;cat<.env", "X=1 cat<.env", "cat<.env>/dev/tty", "env>/dev/tty", "cat .env>out.txt>/dev/tty",
+     "{ trap 'exec >&2' DEBUG; env; } > out.txt", "{ trap 'eval \"exec >&2\"' DEBUG; : ; cat .env; } > out.txt"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    ["echo do env", "cat<<.env", "env>out.txt", "cat .env>out.txt", "cat<.env>out.txt", "cat .env 2>&1>out.txt", "ls 'a<.env'", "{ env; exec >&2; echo \"while\"; } > out.txt", "x=${x:-(} ls", "x=$(( 1 )) ls", "f() { echo \"$1\" > note.txt; }; { f a; env; } > out.txt", "trap - EXIT", "trap 'rm -f tmp.txt' EXIT", "eval 'env > out.txt'", "{ echo $x > note.txt; env; } > out.txt",
+     "cat $(echo fi) then { ls; }", "'do' ls", "if true; then env > out.txt; fi", "while read -r line; do echo \"$line\"; done < list.txt",
+     "case $x in a) ls;; esac", "for f in *.rb; do wc -l \"$f\"; done"].each do |command|
+      assert_nil secret_decision(command), command
+    end
+    # An escaped < is an argument, so the > after it is the redirect that wins.
+    assert_equal "deny", secret_decision("cat .env >x \\<>/dev/tty")
+    assert_nil secret_decision("cat .env >x <>/dev/tty")
+    assert_equal "deny", secret_decision("cat .env >x 1<>/dev/tty")
+    assert_equal "deny", secret_decision("{ { { exec >&2; }; }; cat .env; } | sha256sum")
+    assert_nil secret_decision("{ ( exec >&2 ); env; } > out.txt")
+    assert_nil secret_decision("{ env; { exec >&2; }; } > out.txt")
+    # exec is matched as any word of a stage that holds a redirect, however it is reached.
+    ["{ x+=1 exec >&2; env; } > out.txt", "{ a[0]=1 exec >&2; env; } > out.txt",
+     "{ case a in a) exec >&2;; esac; env; } > out.txt", "{ {fd}>/dev/null exec >&2; env; } > out.txt"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # The price: exec as a mere argument beside a redirect is refused too.
+    assert_equal "deny", secret_decision("{ echo exec > /dev/null; env; } > out.txt")
+    assert_nil secret_decision("{ echo exec; env; } > out.txt")
+    assert_nil secret_decision("{ env; exec >&2; } > out.txt")
+    assert_nil secret_decision("{ exec ls; env; } > out.txt")
+    # The value of a format option is a format even when it is `--`.
+    assert_equal "deny", secret_decision("docker inspect --format -- --format '{{.Config.Env}}' web")
+    assert_equal "deny", secret_decision("docker inspect -f -- --format '{{.Config.Env}}' web")
+    assert_nil secret_decision("docker inspect -f '{{.State.Status}}' -- web")
+    # A NUL ends the value of a $'...' string.
+    assert_equal "deny", secret_decision("$'env\\0x' -0")
+    assert_equal "deny", secret_decision("$'cat\\x00rest' .env")
+    assert_equal "deny", secret_decision("cat $'\\U00010000.env'")
+    assert_equal "deny", secret_decision("cat $'x\\U0001F600'/.env")
+    assert_equal "deny", secret_decision("$'e\\UFFFFFFFFnv'")
+    assert_equal "deny", secret_decision("cat $'.e\\U80000000nv'")
+    ["$'env\\c@x' -0", "$'env\\c x' -0", "$'env\\400x' -0", "$'env\\u0000x' -0", "$'env\\c\u0800junk' -0"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    # <> on descriptor 1 is a redirect of stdout; >&01 is stdout onto itself.
+    assert_equal "deny", secret_decision("cat .env > out.txt 1<> /dev/tty")
+    assert_nil secret_decision("cat .env > out.txt <> /dev/tty")
+    assert_nil secret_decision("env > /dev/null >&01")
+    assert_equal "deny", secret_decision("env > /dev/null >&02")
     # Odd inputs are refused or read, never waved through.
     assert_equal "deny", secret_decision("echo $'a\\c\\'b'; env")
     assert_equal "deny", secret_decision("echo __group_#{'9' * 4301}__; env")

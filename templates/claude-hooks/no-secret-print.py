@@ -46,6 +46,8 @@ SAFE_SINK_STAGE = re.compile(
     r"^(?:cut\s+(?:-d\s*['\"]?=['\"]?\s+-f\s*1|-f\s*1\s+-d\s*['\"]?=['\"]?)|wc|sha\d*sum|md5sum|b2sum)(?:\s+-[a-z]+)*\s*$"
 )
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+# An assignment before a command, as the shell takes one: `x=1`, `x+=1`, `a[0]=1`.
+ASSIGNS = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=")
 # Wrappers that run another command, with the options of each that take a separate argument (short and long;
 # a long option written --name=value takes none).
 WRAPPERS = {
@@ -165,8 +167,151 @@ def masked(stage: str) -> str:
     return "".join(out)
 
 
+KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "coproc"}
+# A loop runs its body again, and a function can be called again, after an exec in it has re-pointed stdout.
+REPEATS = re.compile(r"\b(?:while|until|for|select|function)\b|\(\s*\)")
+
+
+def expands(text: str, at: int) -> bool:
+    """The `{` at this place opens a `${ }` expansion: a `$` stands before it that is not the second of `$$`,
+    the shell's own process number, after which a brace is plain text."""
+    dollars = len(text[:at]) - len(text[:at].rstrip("$"))
+    lead = text[:at - dollars]
+    if (len(lead) - len(lead.rstrip("\\"))) % 2:
+        dollars -= 1  # the first of them is escaped, a plain character
+    return dollars % 2 == 1
+
+
+def pattern_end(spelt: str) -> int:
+    """Where the `)` that ends a case pattern stands in this word, by its masked spelling, or -1. The `)` of a
+    substitution or of any bracket opened in the same word, `x=$(date)`, is not one, nor is one inside `${ }`."""
+    depth, braces, ticks, at = 0, 0, False, -1
+    for i, c in enumerate(spelt):
+        if c == "(" and i == 0:
+            continue  # the optional bracket that opens a pattern, `(a) command`
+        if c == "`":
+            ticks = not ticks
+        elif ticks:
+            continue  # inside backticks, where a bracket belongs to the substitution
+        elif c == "{" and expands(spelt, i):
+            braces += 1
+        elif c == "}" and braces:
+            braces -= 1
+        elif braces:
+            continue  # inside ${ }, where a bracket is text
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            if depth:
+                depth -= 1
+            else:
+                at = i
+    return at
+
+
+def opens(text: str, i: int) -> bool:
+    """The `$` at text[i] opens a `$( )` or a `${ }`. After `$$`, the process number, a brace is plain text."""
+    return text[i] == "$" and (text[i + 1:i + 2] == "(" or (text[i + 1:i + 2] == "{" and expands(text, i + 1)))
+
+
+def skip_substitution(text: str, i: int, quoted: bool, depth: int = 0) -> int:
+    """The index just past the substitution whose opening `(`, `{` or backtick is at text[i]; the end of the text
+    if nothing closes it. Each `$( )` inside starts quoting afresh, as in the shell, and a `${ }` keeps the
+    quoting it was written in: inside double quotes a single quote in it is a plain character."""
+    if depth > MAX_DEPTH:
+        deny("This command nests substitutions too deeply to be checked for printed secrets. Flatten it.")
+    opener, n = text[i], len(text)
+    if opener == "`":
+        i += 1
+        while i < n and text[i] != "`":
+            i += 2 if text[i] == "\\" else 1
+        return min(i + 1, n)
+    closer, level, plain = {"(": ")", "{": "}"}[opener], 1, quoted and opener == "{"
+    i += 1
+    while i < n:
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "'" and not plain:
+            end = text.find("'", i + 1)
+            i = n if end < 0 else end + 1
+            continue
+        if c == '"':
+            # A double-quoted string: it ends at the next quote that is not inside a substitution of its own.
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == "`" or opens(text, i):
+                    i = skip_substitution(text, i if text[i] == "`" else i + 1, True, depth + 1)
+                else:
+                    i += 1
+            i += 1
+            continue
+        if c == "`" or opens(text, i):
+            i = skip_substitution(text, i if c == "`" else i + 1, plain, depth + 1)
+            continue
+        if c == "(" and opener == "(":
+            level += 1
+        elif c == closer:
+            level -= 1
+            if not level:
+                return i + 1
+        i += 1
+    return n
+
+
+def part_redirects(stage: str) -> str:
+    """The stage with a space put before each redirect written straight after a word, `cat<file`, so that the
+    word and the redirect are read apart as the shell reads them. Only operators written unquoted count. Digits
+    that are a whole word are the redirect's descriptor and stay with it, as does a `{name}`; a here-document
+    or here-string (`<<`, `<<<`) is left as written, since what follows it is text, not a file."""
+    shape, out, last = masked(stage), [], 0
+    for m in re.finditer(r"&?[<>]+", shape):
+        at = m.start()
+        if m.group().lstrip("&").startswith("<<") or at == 0 or shape[at - 1] in " \t\r\n":
+            continue
+        word = re.search(r"[^ \t\r\n]*$", shape[:at]).group()
+        if word.isdigit() or re.fullmatch(r"\{[A-Za-z_][A-Za-z0-9_]*\}", word):
+            continue
+        out.append(stage[last:at] + " ")
+        last = at
+    out.append(stage[last:])
+    return "".join(out)
+
+
+def fold_substitutions(stage: str) -> str:
+    """The stage with each `$( )`, `${ }` and backtick substitution replaced by one plain word, `$__sub__`.
+
+    What is written inside one belongs to it: its spaces, quotes and brackets say nothing about where the words
+    of this stage begin and end, and read as if they did they hide the command that follows
+    (`x="$(echo "(")" env`). A substitution is one inside double quotes too."""
+    out, i, n, q = [], 0, len(stage), None
+    while i < n:
+        c = stage[i]
+        if c == "\\" and q != "'":
+            out.append(stage[i:i + 2])
+            i += 2
+            continue
+        if q == "'":
+            q = None if c == "'" else q
+        elif c == "`" or opens(stage, i):
+            i = skip_substitution(stage, i if c == "`" else i + 1, q == '"')
+            out.append("$__sub__")
+            continue
+        elif q:
+            q = None if c == q else q
+        elif c in "'\"":
+            q = c
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def words(stage: str):
     """The command words after any wrappers (sudo, env, nice ...) and VAR=value assignments."""
+    stage = fold_substitutions(stage)
     # Backslashes left at the end of a stage (the end of a comment, say) escape nothing, and would stop it being read.
     stage = re.sub(r"\\+\s*$", "", stage)
     try:
@@ -176,21 +321,79 @@ def words(stage: str):
     # Redirections are not arguments: neither the operator nor, when it stands alone (`> file`), its target. An
     # operator is one only where it was written unquoted, so each word is judged by its masked spelling.
     shape = [m for m in re.split(r"[ \t\r\n]+", masked(stage)) if m]  # the characters shlex splits on
-    if len(shape) != len(w):
+    lined_up = len(shape) == len(w)
+    # Each word as it was written, quotes and all; the masked spelling has one character for each of the stage's.
+    written = [stage[m.start():m.end()] for m in re.finditer(r"[^ \t\r\n]+", masked(stage))] if lined_up else w
+    if not lined_up:
         shape = ["Q"] * len(w)  # cannot line the words up: take none of them for a redirect, so none is dropped
-    kept, skip = [], False
-    for a, m in zip(w, shape):
+    kept, spelt, raw, skip = [], [], [], False
+    for a, m, r in zip(w, shape, written):
         if skip:
             skip = False
-        elif re.fullmatch(r"(?:\d*|&)(?:>>?|<<?<?|<>)[&|]?", m):
+        elif re.fullmatch(r"(?:\d*|&|\{[A-Za-z_][A-Za-z0-9_]*\})(?:>>?|<<?<?|<>)[&|]?", m):
             skip = True
-        elif not re.match(r"^(?:\d*|&)[<>]", m):
+        elif not re.match(r"^(?:\d*|&|\{[A-Za-z_][A-Za-z0-9_]*\})[<>]", m):
             kept.append(a)
+            spelt.append(m if lined_up else a)
+            raw.append(r)
     w = kept
+    # A keyword that opens or continues a compound command is followed by a command: `do env`, `then env`,
+    # `! env`. So is a case pattern, `a) env` or `a)env`. Only a `)` written unquoted ends a pattern, which the
+    # masked spelling tells; where the words could not be lined up with it, every `)` counts.
+    while w:
+        if w[0] in KEYWORDS and spelt[0] == w[0]:  # written unquoted: `'do' env` runs a command called do
+            w, spelt, raw = w[1:], spelt[1:], raw[1:]
+        elif pattern_end(spelt[0]) >= 0:
+            cut = pattern_end(spelt[0]) + 1
+            tail = spelt[0][cut:]
+            if not tail:
+                w, spelt, raw = w[1:], spelt[1:], raw[1:]
+            else:
+                # The command written straight after the pattern, read from where the pattern ends as written.
+                try:
+                    text = "".join(shlex.split(raw[0][cut:])) if lined_up else tail
+                except ValueError:
+                    text = tail
+                w, spelt, raw = [text] + w[1:], [tail if lined_up else "Q"] + spelt[1:], [raw[0][cut:]] + raw[1:]
+                if not lined_up:
+                    break
+        elif spelt[1:2] == [")"]:
+            # A pattern whose own brackets are balanced, `@(a|b) )`, or the last of several, `a | b )`.
+            w, spelt, raw = w[2:], spelt[2:], raw[2:]
+        elif GROUP.fullmatch(w[0]) and w[1:2] and w[1] in KEYWORDS:
+            # A group as the condition, `if (true) then env`: the command is what follows the keyword.
+            w, spelt, raw = w[1:], spelt[1:], raw[1:]
+        elif w[0] == "case" and "in" in w[1:]:
+            at = w.index("in") + 1
+            w, spelt, raw = w[at:], spelt[at:], raw[at:]
+            while w and pattern_end(spelt[0]) < 0:
+                w, spelt, raw = w[1:], spelt[1:], raw[1:]
+        else:
+            break
     while w:
         head = w[0].rsplit("/", 1)[-1]
-        if NAME.match(w[0]):
-            w = w[1:]
+        if ASSIGNS.match(w[0]):
+            # The value may run on over spaces inside brackets, `x=$(( 1 + 2 ))`: it ends where they balance.
+            # Only brackets written unquoted count, which the masked spelling tells.
+            # Inside `${ }` a bracket is text, and the value runs on until the brace closes.
+            marks = spelt[len(spelt) - len(w):]
+            open_ = braces = 0
+            ticks = False  # inside backticks, where a bracket belongs to the substitution
+            while w:
+                for k, c in enumerate(marks[0]):
+                    if c == "`":
+                        ticks = not ticks
+                    elif ticks:
+                        continue
+                    elif c == "{" and expands(marks[0], k):
+                        braces += 1
+                    elif c == "}" and braces:
+                        braces -= 1
+                    elif not braces:
+                        open_ += (c == "(") - (c == ")")
+                w, marks = w[1:], marks[1:]
+                if open_ <= 0 and not braces and not ticks:
+                    break
             continue
         if head not in WRAPPERS:
             break
@@ -258,23 +461,32 @@ def stdout_redirect(stage: str):
             i += 1
         elif c in "'\"":
             q = c
-        elif c == "`" or c == "(" or (c == "{" and stage[i - 1:i] == "$" and i > 0):
+        elif c == "`" or c == "(" or (c == "{" and expands(stage, i)):
             # What is written inside a substitution, an expansion or an array belongs to it, not to this stage.
             i = skip_balanced(stage, i)
             continue
-        elif c == ">" and stage[i - 1:i] != "<" or (c == ">" and i == 0):
-            j = i
+        elif c == ">":
+            # `<>` opens for reading and writing; without a number it is stdin, with 1 it is stdout.
+            # An escaped `\<` is a plain character, and the `>` after it is an ordinary redirect.
+            slashes = len(stage[:max(i - 1, 0)]) - len(stage[:max(i - 1, 0)].rstrip("\\"))
+            both = i > 0 and stage[i - 1] == "<" and slashes % 2 == 0
+            j = end = i - 1 if both else i
             while j > 0 and stage[j - 1] in "0123456789":
                 j -= 1
-            fd = stage[j:i] if j == 0 or stage[j - 1] in " \t" else ""
+            fd = stage[j:end] if j == 0 or stage[j - 1] in " \t" else ""
             i += 1
             if stage[i:i + 1] in (">", "|"):
                 i += 1
-            if fd == "" or fd.lstrip("0") == "1":  # 01> is 1>, however many zeros
+            # `{fd}>file` opens a new descriptor, not stdout: only as a word of its own that is a variable name.
+            # The space before it must be one written unquoted, which the masked spelling tells.
+            # The name itself must be written plainly: `{fd""}` and `{f\d}` are ordinary words.
+            token = re.search(r"(?:^|[ \t])(\{[A-Za-z_][A-Za-z0-9_]*\})$", masked(stage)[:end])
+            named_fd = bool(token) and stage[token.start(1):end] == token.group(1)
+            if not named_fd and (fd.lstrip("0") == "1" if (fd or both) else True):  # 01> is 1>, however many zeros
                 rest = stage[i:].lstrip()
                 if rest.startswith("&"):
                     target = re.match(r"&\s*([^\s&|;<>]*)", rest).group(1)
-                    if target != "1":
+                    if target.lstrip("0") != "1" or not target:
                         found = "file" if target == "-" else "terminal"
                 elif rest.startswith("("):
                     found = "terminal"
@@ -338,16 +550,19 @@ def inspect_format_leaks(f: str) -> bool:
 
 def inspect_formats(w):
     """The --format / -f templates given to docker inspect, in any of their spellings."""
-    out, args = [], w[1:]
-    for i, a in enumerate(args):
+    out, args, i = [], w[1:], 0
+    while i < len(args):
+        a = args[i]
         if a == "--":
             break  # docker reads everything after this as a name, not an option
         if a in ("-f", "--format") and i + 1 < len(args):
             out.append(args[i + 1])
+            i += 1  # its value, whatever it looks like: `--format --` takes -- as the format
         elif a.startswith("--format="):
             out.append(a[len("--format="):])
         elif a.startswith("-f") and len(a) > 2 and not a.startswith("--"):
             out.append(a[3:] if a[2] == "=" else a[2:])
+        i += 1
     return out
 
 
@@ -380,13 +595,20 @@ def ansi_c_escape(cmd: str, i: int):
         m = re.match(pattern, rest)
         if m:
             try:
-                return chr(int(m.group(1), base)), 1 + m.end()
+                # An octal escape keeps only its low eight bits, so \400 is a NUL too.
+                value = int(m.group(1), base)
+                return chr(value & 0xff if base == 8 else value), 1 + m.end()
             except (ValueError, OverflowError):
-                break
+                # Past the last code point the shell drops the escape or writes bytes that are not text; taking
+                # it out leaves the letters around it joined, which hides nothing.
+                return "", 1 + m.end()
     if rest[:1] == "c":
         # A control character, made from what follows. Where the string ends is decided before that, pair by
         # pair, so only these two characters are taken here and what follows is read in its own right.
-        return "", 2
+        # Those that make a NUL are taken whole, since a NUL ends the string's value: the shell builds the
+        # control character from the first byte, and it is a NUL when that byte's low five bits are all zero.
+        first = rest[1:2].encode("utf-8", "surrogatepass")[:1]
+        return (chr(0), 3) if first and first[0] & 0x1f == 0 else ("", 2)
     if rest[:1] in ANSI_C:
         return ANSI_C[rest[0]], 2
     return cmd[i:i + 2], 2  # not an escape: the shell keeps both characters
@@ -419,6 +641,7 @@ def join_continuations(cmd: str, comments: str = "drop") -> str:
     single = double = comment = ansi = False  # ansi: inside $'...', where a backslash escapes a quote
     word_ended = True  # the last character read ends a word, so a # here starts a comment
     dollar = False  # the last character kept was an unescaped $
+    cut = False  # inside $'...', past a NUL
     while i < n:
         c = cmd[i]
         if comment:
@@ -435,7 +658,9 @@ def join_continuations(cmd: str, comments: str = "drop") -> str:
                 # Decoded as the shell decodes it, into an ordinary single-quoted string, where a quote closes the
                 # string, stands escaped, and reopens it.
                 text, used = ansi_c_escape(cmd, i)
-                out.append(text.replace("'", "'" + BACKSLASH + "''"))
+                cut = cut or text == chr(0)  # the shell ends the string's value at a NUL
+                if not cut:
+                    out.append(text.replace("'", "'" + BACKSLASH + "''"))
                 i += used
                 continue
             elif cmd[i + 1:i + 2] != "\n":
@@ -445,6 +670,10 @@ def join_continuations(cmd: str, comments: str = "drop") -> str:
             continue
         elif single:
             single = ansi = c != "'"
+            if cut and single:
+                i += 1  # past the NUL nothing counts, up to the closing quote
+                continue
+            cut = False
         elif double:
             double = c != '"'
         elif c == "'":
@@ -479,7 +708,8 @@ def ungroup(cmd: str):
     read: left in place they hide the program name, cling to a redirect target, or trail after a safe sink. A
     group that holds one simple command with no redirect of its own, and begins its stage, is put back bare, so `(env) > file`
     reads as `env > file` and `env | (wc -l)` as `env | wc -l`. Any other group becomes a `__group_N__` word,
-    and its commands are returned to be checked on their own, knowing where the group's output goes.
+    and its commands are returned, each with its opening bracket, to be checked on their own, knowing where the
+    group's output goes.
 
     Brackets only open a group where the shell reads a command; `$( )`, `<( )`, `>( )`, `name=( )` and quoted or
     escaped brackets are left as written. A bracket with no partner is left as written too. Comments are already
@@ -491,6 +721,14 @@ def ungroup(cmd: str):
     word, word_start, word_at_cmd = "", 0, True
     target = False  # the next word is the target of a redirect, which changes nothing about what follows it
     before = ""  # the word before the one being read
+    lead = ""  # the word before, when it was a keyword, `function` or `coproc` written as the command
+    shut = False  # a `}` has just closed a group
+    ended = False  # the word before ended a compound command: `fi`, `done`, `esac`, or the `]]` of a test
+    test = False  # inside `[[ ]]`
+    held = []  # the state above and below as it stood when each open substitution began
+    last_at_cmd = False  # the last word read was written as the command
+    sub_end, glued = -2, False  # where the last substitution closed / the word being read began right there
+    cased = was_cased = 0  # how far into `case WORD in` the words read so far are: 1 case, 2 the word, 3 in
     dollar = -2  # where the last unescaped $ stood
     i, n = 0, len(cmd)
 
@@ -499,7 +737,7 @@ def ungroup(cmd: str):
             spans.append((start, end, cmd[start + 1:end - 1], begins_stage))
 
     def end_word(pos):
-        nonlocal word, at_cmd, stage_blank, target, before
+        nonlocal word, at_cmd, stage_blank, target, before, lead, shut, ended, test, last_at_cmd, cased, was_cased
         if not word:
             return
         if target:
@@ -511,11 +749,27 @@ def ungroup(cmd: str):
         elif word == "}" and word_at_cmd and stack and stack[-1][0] == "{":
             close(*stack.pop(), pos)
             at_cmd = stage_blank = False
+            shut = True
         else:
-            # A command follows a keyword, `time -p`, and the name in `function name`.
-            at_cmd = word in COMMAND_WORDS or (word == "-p" and before == "time") or before == "function"
-            stage_blank = False
-        before, word = word, ""
+            # A command follows a keyword, `time -p`, the name in `function name`, and `coproc` with or without
+            # a name. Only where these are themselves written as the command, or straight after a group that
+            # was a condition (`if { true; } then`): as arguments they are plain words, `cat if { .env; }`.
+            # ... or after a condition that has just ended: `if [[ x ]] then`, `if if a; then b; fi then`.
+            keyword = word in COMMAND_WORDS and (word_at_cmd or shut or ended)
+            # An empty case, `case x in esac`, ends on an esac that follows its `in` directly.
+            # The word may be read in several pieces, where it holds a substitution or a space inside one.
+            # Text written straight after a substitution is more of the same word, not an `in` of its own.
+            cased = {0: 1 if word == "case" and word_at_cmd else 0, 1: 2,
+                     2: 3 if word == "in" and not glued else 2, 3: 0}[cased]
+            ended = ((word in ("fi", "done", "esac") and word_at_cmd) or (word == "]]" and test)
+                     or (word == "esac" and was_cased == 3))
+            was_cased = cased
+            test = (test or (word == "[[" and word_at_cmd)) and word != "]]"
+            at_cmd = (keyword or (word == "-p" and lead == "time") or lead in ("function", "coproc")
+                      or (word == "coproc" and word_at_cmd))
+            lead = word if keyword or (word in ("function", "coproc") and word_at_cmd) else ""
+            stage_blank = shut = False
+        before, word, last_at_cmd = word, "", word_at_cmd
 
     while i < n:
         c = cmd[i]
@@ -523,7 +777,7 @@ def ungroup(cmd: str):
             single = c != "'"
         elif c == "\\":
             if not word:
-                word_start, word_at_cmd = i, at_cmd
+                word_start, word_at_cmd, glued = i, at_cmd, i == sub_end + 1
             word += "\\x"
             i += 2
             continue
@@ -532,7 +786,7 @@ def ungroup(cmd: str):
         elif c in "'\"":
             single, double = c == "'", c == '"'
             if not word:
-                word_start, word_at_cmd = i, at_cmd
+                word_start, word_at_cmd, glued = i, at_cmd, i == sub_end + 1
             word += "q"
         elif c in " \t":
             end_word(i)
@@ -544,12 +798,14 @@ def ungroup(cmd: str):
         elif c == "(":
             substitution = dollar == i - 1 or (cmd[i - 1:i] in ("<", ">", "=") and i > 0)
             end_word(i)
+            named_cmd = last_at_cmd  # the word these brackets follow was written as the command
             if substitution:
                 stack.append(["sub", i, False])
+                held.append((ended, shut, lead, test, cased, was_cased))
             elif at_cmd:
                 stack.append(["(", i, stage_blank])
             else:
-                stack.append(["other", i, False])
+                stack.append(["other", i, named_cmd])
             at_cmd = stage_blank = True
         elif c == ")":
             end_word(i)
@@ -560,7 +816,21 @@ def ungroup(cmd: str):
                     close(kind, start, begins_stage, i + 1)
             # A command can follow a closing bracket: the body of a function after `name()`, or the commands
             # of a case branch after its pattern. Not after a substitution, which is part of a word.
-            at_cmd, stage_blank = kind != "sub", False
+            # Nor after an extended glob, `@(x)`, which is part of a word as well.
+            # Empty brackets are a function definition where the word before them is the command, `name()`,
+            # whatever character the name ends in; after an argument they open nothing.
+            if kind == "other" and not cmd[start + 1:i].strip():
+                opens_cmd = begins_stage  # for these brackets: the word before them was the command
+            else:
+                opens_cmd = kind != "sub" and not (kind == "other" and start > 0 and cmd[start - 1] in "@?*+!")
+            at_cmd, stage_blank = opens_cmd, False
+            if kind == "sub" and held:
+                # The words inside a substitution say nothing about what follows it: a `fi` in there ends no
+                # condition out here, and a condition that ended before it has still ended.
+                ended, shut, lead, test, cased, was_cased = held.pop()
+                if cased == 1:
+                    cased = 2  # the substitution was itself the word of the case, or the start of it
+                sub_end = i
         elif c in "<>":
             # Digits just before a redirect are its file descriptor, not a word.
             if word.isdigit():
@@ -569,7 +839,7 @@ def ungroup(cmd: str):
             target = cmd[i + 1:i + 2] != "("
         else:
             if not word:
-                word_start, word_at_cmd = i, at_cmd
+                word_start, word_at_cmd, glued = i, at_cmd, i == sub_end + 1
             word += c
             if c == "$":
                 dollar = i
@@ -580,11 +850,13 @@ def ungroup(cmd: str):
     for start, end, body, begins_stage in spans:
         out.append(cmd[pos:start])
         simple = re.sub(r"[\s;]+$", "", body)
-        if begins_stage and simple.strip() and not re.search(r"[;\n|&(){}#\\<>]", simple):
+        # Not when stdout may be re-pointed from elsewhere (see check): a trap can do it between the group's
+        # redirect and its command, which a bare command with the same redirect would not show.
+        if begins_stage and simple.strip() and not re.search(r"[;\n|&(){}#\\<>]", simple) and not DISTRUST[0]:
             out.append(" " + simple + " ")
         else:
             out.append(" __group_%d__ " % len(inner))
-            inner.append(body)
+            inner.append((body, cmd[start]))
         pos = end
     out.append(cmd[pos:])
     return "".join(out), inner
@@ -594,16 +866,65 @@ MAX_DEPTH = 40  # groups inside groups; far below the interpreter's own recursio
 BUDGET = [5000]  # groups checked for one command, over all readings: a bound on the work, not on honest commands
 
 
+DISTRUST = [False]  # see check
+REBINDS = [False]  # some stage of the command may re-point stdout with exec
+
+
 def check(cmd: str) -> None:
     # Read each way a # can be taken (see join_continuations): one misjudged in either direction then hides
     # nothing.
     for text in dict.fromkeys(join_continuations(cmd, how) for how in ("drop", "keep", "none", "split")):
+        # A function that re-points stdout with exec does so for whoever calls it, wherever it was defined. Which
+        # calls reach which function is not followed: with both in the command, no group's own output is trusted.
+        # That is known only once the command has been read, so such a command is read a second time.
+        DISTRUST[0] = REBINDS[0] = False
         check_commands(text, False, False)
+        # The words that tell are looked for with quotes and backslashes taken out, as exec itself is.
+        if REBINDS[0] and re.search(r"\bfunction\b|\(\s*\)|\btrap\b|\beval\b", re.sub(r"['\"\\]", "", text)):
+            DISTRUST[0] = True
+            check_commands(text, False, False)
 
 
-def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 0) -> None:
+def exec_redirects(stage: str) -> bool:
+    """The stage names exec and holds an unquoted redirect, so it may re-point stdout for what follows.
+
+    exec can be reached in more ways than are worth telling apart (after `name+=value` or a `{fd}>` redirect,
+    inside a one-line `case` branch, through `command`), so any word that is exec counts, with or without a
+    redirect attached. The price is a refusal when exec is only an argument (`echo exec > file`) or cannot reach
+    the commands that follow (in a pipeline stage, in a function that is defined but not called)."""
+    try:
+        args = shlex.split(re.sub(r"\\+\s*$", "", stage))
+        quoted = bool({"eval", "trap"} & {b.rsplit("/", 1)[-1] for a in args for b in re.split(r"[<>&;()]", a)})
+        # eval and trap read a quoted argument as commands, so there its spaces separate words too; elsewhere
+        # they are part of one word.
+        # and may be quoted again inside it, so any exec in the text counts.
+        parts = [b for a in args for b in re.split(r"[<>&;()]", a)]
+        named = "exec" in re.sub(r"['\"\\]", "", stage) if quoted else "exec" in [b.rsplit("/", 1)[-1] for b in parts]
+        # A command word that is an expansion may be exec too: `e=exec; $e >&2`.
+        # A command word with an expansion anywhere in it may spell exec too: `e=exec; $e >&2`, `ex$c >&2`.
+        # words() has taken off the assignments and redirects before it; `command` and `builtin` may remain.
+        w = words(stage) or []
+        while w[:1] in (["command"], ["builtin"]):
+            w = w[1:]
+        # So may one with a glob in it, `ex[e]c`, where a file of that name exists.
+        named = named or bool(w and re.search(r"[$`*?\[]", w[0]))
+        # Under eval or trap an expansion may hold the exec and its redirect both.
+        if quoted and re.search(r"[$`*?\[]", stage):
+            return True
+    except ValueError:
+        named, quoted = True, "eval" in stage or "trap" in stage
+    # eval and trap run their arguments in this shell, so there a quoted redirect is a redirect all the same.
+    return named and bool(re.search(r"[<>]", stage if quoted else masked(stage)))
+
+
+def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 0) -> bool:
     """Check each command. outer_safe / outer_hashed: these commands sit in a subshell or group whose own output
-    goes to a file or safe sink / to a file or a sink that prints only a hash or a count."""
+    goes to a file or safe sink / to a file or a sink that prints only a hash or a count. Returns whether one of
+    them re-points stdout with exec, here or in a `{ }` group inside (which runs in the same shell; a subshell
+    keeps such a change to itself)."""
+    rebound, whole = False, cmd
+    if DISTRUST[0]:
+        outer_safe = outer_hashed = False
     BUDGET[0] -= 1
     if depth > MAX_DEPTH or BUDGET[0] < 0:
         deny("This command nests subshells or groups too deeply to be checked for printed secrets. Flatten it.")
@@ -612,23 +933,49 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
     readings = [segments(cmd)]
     if segments(cmd, True) != readings[0]:
         readings.append(segments(cmd, True))
-    for seg in (seg for reading in readings for seg in reading):
-        pipe = stages(seg)
+    for seg in (seg for reading in readings for seg in [None] + reading):
+        if seg is None:  # the start of a reading
+            inherit_safe, inherit_hashed = outer_safe, outer_hashed
+            continue
+        pipe = [part_redirects(st) for st in stages(seg)]
+        # `exec` with a redirect and no command re-points stdout for everything after it here, so where the
+        # group's own output goes no longer says where these commands print.
+        if any(exec_redirects(st) for st in pipe):
+            inherit_safe = inherit_hashed = False
+            rebound = True
+            REBINDS[0] = True
         for idx, st in enumerate(pipe):
             fate, hash_fate = output_fate(pipe, idx), output_fate(pipe, idx, HASH_SINK_STAGE)
-            safe = fate == "safe" or (fate == "through" and outer_safe)
-            hashed = hash_fate == "safe" or (hash_fate == "through" and outer_hashed)
+            safe = fate == "safe" or (fate == "through" and inherit_safe)
+            hashed = hash_fate == "safe" or (hash_fate == "through" and inherit_hashed)
             for g in GROUP.findall(st):
                 if int(g) < len(inner):
-                    check_commands(inner[int(g)], safe, hashed, depth + 1)
+                    body, bracket = inner[int(g)]
+                    if check_commands(body, safe, hashed, depth + 1) and bracket == "{":
+                        # What follows the group, in this stage or after it, no longer prints where this
+                        # group's own output goes. A later group in the same stage is refused even when it has a
+                        # redirect or a pipe of its own: which of the stage's redirects belongs to which group
+                        # is not worth telling apart, and a refusal is the safe side.
+                        inherit_safe = inherit_hashed = safe = hashed = False
+                        rebound = True
             w = words(st)
             if not w:
                 continue
             prog = w[0].rsplit("/", 1)[-1]
+            # eval runs its arguments as commands, and trap runs its action later in this same shell, where no
+            # redirect written here need still hold.
+            given = w[2:] if w[1:2] == ["--"] else w[1:]  # the shell takes a leading -- for itself
+            if (prog == "eval" and given) or (prog == "trap" and len(given) > 1):
+                text = " ".join(given) if prog == "eval" else given[0]
+                if check_commands(text, safe and prog == "eval", hashed and prog == "eval", depth + 1) and prog == "eval":
+                    # eval ran it in this shell, so stdout has moved for what follows.
+                    inherit_safe = inherit_hashed = False
+                    rebound = REBINDS[0] = True
             # Environment dumps.
             if prog in ("env", "printenv"):
                 operands = [a for a in w[1:] if not a.startswith("-")]
-                if (not operands or any(SECRETISH.search(a) for a in operands)) and not safe:
+                # An operand that is a substitution may name a secret: its text is not read here.
+                if (not operands or any(SECRETISH.search(a) or "$__sub__" in a for a in operands)) and not safe:
                     deny("This would print environment values, which include secrets. Check a variable by "
                          "length or hash instead, e.g. `[ -n \"$NAME\" ] && echo set`, or list names only with "
                          "`env | cut -d= -f1`.")
@@ -666,6 +1013,10 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             if safe:
                 continue
             deny(DENY_FILE.format(f=files[0]))
+    if rebound and (outer_safe or outer_hashed) and REPEATS.search(masked(whole)):  # as syntax, not quoted text
+        # What runs before the exec runs after it too, the next time round.
+        check_commands(whole, False, False, depth + 1)
+    return rebound
 
 
 def main() -> None:

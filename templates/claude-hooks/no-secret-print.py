@@ -662,8 +662,6 @@ def ungroup(cmd: str):
             # A command can follow a closing bracket: the body of a function after `name()`, or the commands
             # of a case branch after its pattern. Not after a substitution, which is part of a word.
             at_cmd, stage_blank = kind != "sub", False
-            if kind == "sub":
-                ended = shut = False  # a word goes on, or has been written, since the condition ended
         elif c in "<>":
             # Digits just before a redirect are its file descriptor, not a word.
             if word.isdigit():

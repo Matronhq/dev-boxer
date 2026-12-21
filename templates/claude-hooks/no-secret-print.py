@@ -707,6 +707,7 @@ def ungroup(cmd: str):
     ended = False  # the word before ended a compound command: `fi`, `done`, `esac`, or the `]]` of a test
     test = False  # inside `[[ ]]`
     held = []  # the four above as they stood when each open substitution began
+    last_at_cmd = False  # the last word read was written as the command
     dollar = -2  # where the last unescaped $ stood
     i, n = 0, len(cmd)
 
@@ -715,7 +716,7 @@ def ungroup(cmd: str):
             spans.append((start, end, cmd[start + 1:end - 1], begins_stage))
 
     def end_word(pos):
-        nonlocal word, at_cmd, stage_blank, target, before, lead, shut, ended, test
+        nonlocal word, at_cmd, stage_blank, target, before, lead, shut, ended, test, last_at_cmd
         if not word:
             return
         if target:
@@ -740,7 +741,7 @@ def ungroup(cmd: str):
                       or (word == "coproc" and word_at_cmd))
             lead = word if keyword or (word in ("function", "coproc") and word_at_cmd) else ""
             stage_blank = shut = False
-        before, word = word, ""
+        before, word, last_at_cmd = word, "", word_at_cmd
 
     while i < n:
         c = cmd[i]
@@ -769,13 +770,14 @@ def ungroup(cmd: str):
         elif c == "(":
             substitution = dollar == i - 1 or (cmd[i - 1:i] in ("<", ">", "=") and i > 0)
             end_word(i)
+            named_cmd = last_at_cmd  # the word these brackets follow was written as the command
             if substitution:
                 stack.append(["sub", i, False])
                 held.append((ended, shut, lead, test))
             elif at_cmd:
                 stack.append(["(", i, stage_blank])
             else:
-                stack.append(["other", i, False])
+                stack.append(["other", i, named_cmd])
             at_cmd = stage_blank = True
         elif c == ")":
             end_word(i)
@@ -787,9 +789,13 @@ def ungroup(cmd: str):
             # A command can follow a closing bracket: the body of a function after `name()`, or the commands
             # of a case branch after its pattern. Not after a substitution, which is part of a word.
             # Nor after an extended glob, `@(x)`, which is part of a word as well.
-            # Empty brackets are a function definition, whose name may end in one of these characters.
-            glob = kind == "other" and start > 0 and cmd[start - 1] in "@?*+!" and bool(cmd[start + 1:i].strip())
-            at_cmd, stage_blank = kind != "sub" and not glob, False
+            # Empty brackets are a function definition where the word before them is the command, `name()`,
+            # whatever character the name ends in; after an argument they open nothing.
+            if kind == "other" and not cmd[start + 1:i].strip():
+                opens_cmd = begins_stage  # for these brackets: the word before them was the command
+            else:
+                opens_cmd = kind != "sub" and not (kind == "other" and start > 0 and cmd[start - 1] in "@?*+!")
+            at_cmd, stage_blank = opens_cmd, False
             if kind == "sub" and held:
                 # The words inside a substitution say nothing about what follows it: a `fi` in there ends no
                 # condition out here, and a condition that ended before it has still ended.

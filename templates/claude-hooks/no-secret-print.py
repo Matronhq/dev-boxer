@@ -219,9 +219,9 @@ def words(stage: str):
     for a, m, r in zip(w, shape, written):
         if skip:
             skip = False
-        elif re.fullmatch(r"(?:\d*|&|\{[A-Za-z_]\w*\})(?:>>?|<<?<?|<>)[&|]?", m):
+        elif re.fullmatch(r"(?:\d*|&|\{[A-Za-z_][A-Za-z0-9_]*\})(?:>>?|<<?<?|<>)[&|]?", m):
             skip = True
-        elif not re.match(r"^(?:\d*|&|\{[A-Za-z_]\w*\})[<>]", m):
+        elif not re.match(r"^(?:\d*|&|\{[A-Za-z_][A-Za-z0-9_]*\})[<>]", m):
             kept.append(a)
             spelt.append(m if lined_up else a)
             raw.append(r)
@@ -264,10 +264,20 @@ def words(stage: str):
         if ASSIGNS.match(w[0]):
             # The value may run on over spaces inside brackets, `x=$(( 1 + 2 ))`: it ends where they balance.
             # Only brackets written unquoted count, which the masked spelling tells.
+            # Inside `${ }` a bracket is text, and the value runs on until the brace closes.
             marks = spelt[len(spelt) - len(w):]
-            open_, w, marks = marks[0].count("(") - marks[0].count(")"), w[1:], marks[1:]
-            while open_ > 0 and w:
-                open_, w, marks = open_ + marks[0].count("(") - marks[0].count(")"), w[1:], marks[1:]
+            open_ = braces = 0
+            while w:
+                for k, c in enumerate(marks[0]):
+                    if c == "{" and marks[0][k - 1:k] == "$" and k > 0:
+                        braces += 1
+                    elif c == "}" and braces:
+                        braces -= 1
+                    elif not braces:
+                        open_ += (c == "(") - (c == ")")
+                w, marks = w[1:], marks[1:]
+                if open_ <= 0 and not braces:
+                    break
             continue
         if head not in WRAPPERS:
             break
@@ -352,7 +362,7 @@ def stdout_redirect(stage: str):
             if stage[i:i + 1] in (">", "|"):
                 i += 1
             # `{fd}>file` opens a new descriptor, not stdout: only as a word of its own that is a variable name.
-            named_fd = bool(re.search(r"(?:^|[ \t])\{[A-Za-z_]\w*\}$", stage[:end]))
+            named_fd = bool(re.search(r"(?:^|[ \t])\{[A-Za-z_][A-Za-z0-9_]*\}$", stage[:end]))
             if not named_fd and (fd.lstrip("0") == "1" if (fd or both) else True):  # 01> is 1>, however many zeros
                 rest = stage[i:].lstrip()
                 if rest.startswith("&"):
@@ -753,7 +763,8 @@ def exec_redirects(stage: str) -> bool:
         w = words(stage) or []
         while w[:1] in (["command"], ["builtin"]):
             w = w[1:]
-        named = named or bool(w and re.search(r"[$`]", w[0]))
+        # So may one with a glob in it, `ex[e]c`, where a file of that name exists.
+        named = named or bool(w and re.search(r"[$`*?\[]", w[0]))
         # Under eval or trap an expansion may hold the exec and its redirect both.
         if quoted and re.search(r"[$`]", stage):
             return True
@@ -855,7 +866,7 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             if safe:
                 continue
             deny(DENY_FILE.format(f=files[0]))
-    if rebound and (outer_safe or outer_hashed) and REPEATS.search(whole):
+    if rebound and (outer_safe or outer_hashed) and REPEATS.search(masked(whole)):  # as syntax, not quoted text
         # What runs before the exec runs after it too, the next time round.
         check_commands(whole, False, False, depth + 1)
     return rebound

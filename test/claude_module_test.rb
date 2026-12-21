@@ -366,10 +366,13 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "e=exec; { x+=$(echo hi there) $e >&2; env; } > out.txt", "e=exec; { a[0]=$(( 1 + 2 )) $e >&2; env; } > out.txt",
      "cat .env > out.txt ${fd}>/dev/tty", "cat .env > out.txt >{fd}>/dev/tty", "cat .env > out.txt {1}>/dev/tty",
      "cat .env > out.txt \\{fd}>/dev/tty", "cat .env > out.txt x{fd}>/dev/tty",
+     "x=${x:-(} env", "x=${x:-a b} cat .env", "x=${x:-)} y=$(( 1 + 2 )) env", "cat .env >out.txt {f\u00e9}>&2",
+     "{ ex[e]c >&2; env; } > out.txt", "{ e?ec >&2; cat .env; } | sha256sum", "{ command ex* >&2; env; } > out.txt",
+     "{ eval 'while :; do env; exec >&2; done'; } > out.txt",
      "{ trap 'exec >&2' DEBUG; env; } > out.txt", "{ trap 'eval \"exec >&2\"' DEBUG; : ; cat .env; } > out.txt"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
-    ["echo do env", "x=$(( 1 )) ls", "f() { echo \"$1\" > note.txt; }; { f a; env; } > out.txt", "trap - EXIT", "trap 'rm -f tmp.txt' EXIT", "eval 'env > out.txt'", "{ echo $x > note.txt; env; } > out.txt",
+    ["echo do env", "{ env; exec >&2; echo \"while\"; } > out.txt", "x=${x:-(} ls", "x=$(( 1 )) ls", "f() { echo \"$1\" > note.txt; }; { f a; env; } > out.txt", "trap - EXIT", "trap 'rm -f tmp.txt' EXIT", "eval 'env > out.txt'", "{ echo $x > note.txt; env; } > out.txt",
      "cat $(echo fi) then { ls; }", "'do' ls", "if true; then env > out.txt; fi", "while read -r line; do echo \"$line\"; done < list.txt",
      "case $x in a) ls;; esac", "for f in *.rb; do wc -l \"$f\"; done"].each do |command|
       assert_nil secret_decision(command), command

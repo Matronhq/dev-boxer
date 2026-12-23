@@ -33,6 +33,13 @@ class PortCheckTest < DevBoxer::Testing::ModuleTestCase
     assert_empty DevBoxer::PortCheck.busy(config({}), @shell, module_names: %w[users matron])
   end
 
+  def test_a_node_26_bridge_holding_its_ports_is_fine_on_a_re_run
+    respond(ss(9802), success: true, stdout: %(LISTEN 0 511 127.0.0.1:9802 0.0.0.0:* users:(("node-MainThread",pid=864,fd=21))\n))
+    respond(ss(9803), success: true, stdout: %(LISTEN 0 511 127.0.0.1:9803 0.0.0.0:* users:(("node-MainThread",pid=865,fd=19))\n))
+    respond(ss(9810), success: true, stdout: "")
+    assert_empty DevBoxer::PortCheck.busy(config({}), @shell, module_names: %w[matron])
+  end
+
   def test_only_ports_of_the_steps_about_to_run_are_checked
     respond_default(success: true, stdout: %(LISTEN 0 1 0.0.0.0:1 0.0.0.0:* users:(("other",pid=2,fd=3))\n))
     busy = DevBoxer::PortCheck.busy(config({}), @shell, module_names: %w[hello-world])

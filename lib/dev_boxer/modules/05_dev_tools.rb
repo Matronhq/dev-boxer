@@ -6,6 +6,12 @@ module DevBoxer
       module_name  "dev-tools"
       module_order 5
 
+      # Node.js major installed from NodeSource. 26 is the Active LTS line
+      # (supported until April 2029). A box on another major is moved to this
+      # one: the NodeSource setup script swaps the apt source and apt-get
+      # install upgrades the package.
+      NODE_MAJOR = 26
+
       BASE_PACKAGES = %w[
         git build-essential make cmake htop jq unzip wget curl tree ffmpeg
         qrencode
@@ -34,14 +40,46 @@ module DevBoxer
       end
 
       def install_node
-        if shell.command_exists?("node") && shell.sh!("node --version").include?("v22")
-          skip "Node.js 22 already installed"
+        if shell.command_exists?("node")
+          current = shell.sh!("node --version").strip
+          return upgrade_node_within_major(current) if current.start_with?("v#{NODE_MAJOR}.")
+        end
+        info "Installing Node.js #{NODE_MAJOR} LTS"
+        shell.sh!("curl -fsSL https://deb.nodesource.com/setup_#{NODE_MAJOR}.x | bash -")
+        shell.apt_install("nodejs")
+        # The pipe above has no pipefail: a failed download feeds bash an
+        # empty script and still exits 0, and apt then reinstalls the old
+        # major. Check what actually got installed.
+        installed = shell.sh!("node --version").strip
+        unless installed.start_with?("v#{NODE_MAJOR}.")
+          raise Shell::Error, "expected Node.js #{NODE_MAJOR} after install, found #{installed}"
+        end
+        ok "Node.js #{installed} installed"
+      end
+
+      # A box already on NODE_MAJOR still takes that line's newer releases
+      # (security fixes land as patch releases). Unattended upgrades may not
+      # cover the NodeSource source, so refresh it here and upgrade only the
+      # installed package; apt leaves it alone when nothing newer is out.
+      def upgrade_node_within_major(current)
+        shell.apt_update
+        # NEEDRESTART_SUSPEND: Ubuntu's needrestart apt hook would otherwise
+        # restart every service running the replaced node binary, the bridge
+        # included, cutting its live sessions.
+        shell.sh!("NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --only-upgrade nodejs")
+        installed = shell.sh!("node --version").strip
+        if installed == current
+          skip "Node.js #{current} is the newest #{NODE_MAJOR}.x release"
           return
         end
-        info "Installing Node.js 22 LTS"
-        shell.sh!("curl -fsSL https://deb.nodesource.com/setup_22.x | bash -")
-        shell.apt_install("nodejs")
-        ok "Node.js installed"
+        unless installed.start_with?("v#{NODE_MAJOR}.")
+          raise Shell::Error, "expected Node.js #{NODE_MAJOR} after upgrade, found #{installed}"
+        end
+        ok "Node.js upgraded from #{current} to #{installed}"
+        # The file viewer holds no sessions, so it can move to the new binary
+        # now. The bridge keeps running the old one until its next restart.
+        shell.systemctl(:restart, "matron-viewer") if shell.service_active?("matron-viewer")
+        warn "The Matron bridge still runs Node.js #{current} until it restarts"
       end
 
       def install_python

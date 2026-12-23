@@ -143,9 +143,9 @@ The starter runs only security, users, prerequisites, the chosen AI CLI, Matron,
 | 02 | `users`        | Linux user creation, SSH key, sudo, zsh |
 | 03 | `desktop`      | Optional XFCE4 + XRDP + GUI apps (run `~/setup-desktop`) |
 | 04 | `docker`       | Docker Engine + Compose |
-| 05 | `dev-tools`    | Node.js 22, Git, ffmpeg, Python, uv, GitHub CLI |
+| 05 | `dev-tools`    | Node.js 26, Git, ffmpeg, Python, uv, GitHub CLI |
 | 06 | `browsers`     | Chrome, Firefox, Xvfb |
-| 07 | `claude`       | Claude Code CLI + plugins + Chrome DevTools MCP + partial-clone git guard hook |
+| 07 | `claude`       | Claude Code CLI + plugins + Chrome DevTools MCP + guard hooks (partial-clone git searches, printing secrets) |
 | 08 | `matron`       | matron-journal (bundled mode) + matron-bridge, agent enrollment, optional local voice-note transcription (whisper.cpp; set `bridge.voice_notes.enabled: false` when your journal transcribes voice notes, and setup removes it; see below) |
 | 09 | `exposure`     | Trusted IP HTTPS for the starter; Cloudflare Tunnel or self-signed IP TLS in Advanced |
 | 10 | `desktop-apps` | lazydocker, CLAUDE.md, MOTD, optional desktop helper |

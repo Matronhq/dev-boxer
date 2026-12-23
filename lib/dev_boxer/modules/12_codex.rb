@@ -27,7 +27,7 @@ module DevBoxer
 
       # Installed globally as root, like the other npm-delivered tooling, so
       # every account on the box gets it rather than only the first user to
-      # run setup. Node 22 arrives in 05_dev_tools, well before this module.
+      # run setup. Node arrives in 05_dev_tools, well before this module.
       def install_cli
         if config.setup&.profile == "starter"
           version = Components.tool_version("codex")

@@ -191,6 +191,82 @@ class MatronModuleTest < DevBoxer::Testing::ModuleTestCase
     end
   end
 
+  def test_deepinfra_key_goes_to_a_private_file_and_env_names_only_the_path
+    Dir.mktmpdir do |dir|
+      mod = build_matron({ "bridge" => { "deepinfra_api_key" => "test-deepinfra" } }, secrets_path: File.join(dir, "secrets.yml"))
+      key_file = File.join(dir, "matron", "deepinfra-api-key")
+      mod.define_singleton_method(:bridge_dir) { dir }
+      mod.define_singleton_method(:deepinfra_key_path) { key_file }
+
+      mod.send(:write_bridge_env, "/t")
+
+      assert_equal "test-deepinfra\n", File.read(key_file)
+      assert_equal 0o600, File.stat(key_file).mode & 0o777
+      assert_recorded "chown dev:dev #{key_file}"
+      rendered = File.read(File.join(dir, ".env"))
+      assert_equal ["DEEPINFRA_API_KEY_FILE=#{key_file}\n"], rendered.lines.grep(/DEEPINFRA/)
+      refute_includes rendered, "test-deepinfra"
+      refute_recorded(/test-deepinfra/)
+      refute_includes @log_io.string, "test-deepinfra"
+      refute_includes mod.send(:public_render_vars).values, "test-deepinfra"
+    end
+  end
+
+  def test_deepinfra_key_directory_is_reachable_under_a_strict_umask
+    Dir.mktmpdir do |dir|
+      mod = build_matron({ "bridge" => { "deepinfra_api_key" => "test-deepinfra" } })
+      key_file = File.join(dir, "matron", "deepinfra-api-key")
+      mod.define_singleton_method(:deepinfra_key_path) { key_file }
+      old_umask = File.umask(0o077)
+      begin
+        mod.send(:write_deepinfra_key_file)
+      ensure
+        File.umask(old_umask)
+      end
+
+      assert_equal 0o755, File.stat(File.dirname(key_file)).mode & 0o777
+      assert_equal 0o600, File.stat(key_file).mode & 0o777
+    end
+  end
+
+  def test_deepinfra_key_file_sits_beside_the_agent_token
+    mod = build_matron({ "bridge" => { "deepinfra_api_key" => "test-deepinfra" } })
+    assert_equal "DEEPINFRA_API_KEY_FILE=/etc/matron/deepinfra-api-key", mod.send(:deepinfra_api_key_file_line)
+    assert_equal File.dirname(DevBoxer::JournalEnrollment::TOKEN_PATH), File.dirname(mod.send(:deepinfra_key_path))
+  end
+
+  def test_no_deepinfra_key_renders_no_line_and_leaves_the_file_alone
+    [{}, { "bridge" => { "deepinfra_api_key" => "" } }].each do |config|
+      Dir.mktmpdir do |dir|
+        mod = build_matron(config, secrets_path: File.join(dir, "secrets.yml"))
+        key_file = File.join(dir, "deepinfra-api-key")
+        File.write(key_file, "existing")
+        mod.define_singleton_method(:bridge_dir) { dir }
+        mod.define_singleton_method(:deepinfra_key_path) { key_file }
+
+        mod.send(:write_bridge_env, "/t")
+
+        refute_match(/DEEPINFRA/, File.read(File.join(dir, ".env")))
+        assert_equal "existing", File.read(key_file)
+      end
+    end
+  end
+
+  def test_invalid_deepinfra_key_stops_before_writing_and_is_not_echoed
+    Dir.mktmpdir do |dir|
+      mod = build_matron({ "bridge" => { "deepinfra_api_key" => "private\nINJECT=1" } }, secrets_path: File.join(dir, "secrets.yml"))
+      key_file = File.join(dir, "deepinfra-api-key")
+      mod.define_singleton_method(:bridge_dir) { dir }
+      mod.define_singleton_method(:deepinfra_key_path) { key_file }
+
+      error = assert_raises(RuntimeError) { mod.send(:write_bridge_env, "/t") }
+
+      refute_includes error.message, "private"
+      refute_path_exists key_file
+      refute_path_exists File.join(dir, ".env")
+    end
+  end
+
   # /sleep stops the whole box, and whether that is reversible depends on the
   # deployment (here: the host's vm-wake starts a stopped guest again). Only a
   # deployer knows, so dev-boxer ships the key empty and never guesses.

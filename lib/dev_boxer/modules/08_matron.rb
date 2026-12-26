@@ -25,6 +25,8 @@ module DevBoxer
       # bridge falls back to when WHISPER_MODEL_PATH is unset.
       WHISPER_SUBDIR = ".local/share/whisper-cpp".freeze
       DEFAULT_WHISPER_MODEL = "small".freeze
+      # Beside the journal agent token.
+      DEEPINFRA_KEY_PATH = "/etc/matron/deepinfra-api-key".freeze
 
       def run
         section "Matron chat stack"
@@ -282,7 +284,10 @@ module DevBoxer
 
       def write_bridge_env(token_file)
         info "Generating bridge .env"
-        render_private_template("matron-bridge.env", "#{bridge_dir}/.env", bridge_env_vars(token_file))
+        vars = bridge_env_vars(token_file)
+        # Before .env, so .env never names a key file that is not there yet.
+        write_deepinfra_key_file
+        render_private_template("matron-bridge.env", "#{bridge_dir}/.env", vars)
         shell.sh!("chown #{username}:#{username} #{bridge_dir}/.env")
         ok "Bridge .env generated"
       end
@@ -304,6 +309,7 @@ module DevBoxer
           "NODE_EXTRA_CA_LINE" => node_extra_ca_line,
           "WHISPER_MODEL_LINE" => whisper_model_line,
           "OPENAI_API_KEY_LINE" => openai_api_key_line,
+          "DEEPINFRA_API_KEY_FILE_LINE" => deepinfra_api_key_file_line,
           "SUMMARY_PROVIDERS_LINE" => summary_providers_line,
           "SUMMARY_ANTHROPIC_API_KEY_LINE" => summary_anthropic_api_key_line,
           # /sleep: the host command the bridge runs to stop this box on
@@ -357,6 +363,36 @@ module DevBoxer
         return "" if key.empty?
         raise "Invalid bridge.summary_anthropic_api_key format" unless key.match?(/\A[A-Za-z0-9_-]+\z/)
         "SUMMARY_ANTHROPIC_API_KEY=#{key}"
+      end
+
+      # Optional: with a DeepInfra key the bridge offers DeepSeek models. It
+      # reads the key from a file, so .env carries only the path. Never log
+      # the value or interpolate it into shell argv.
+      def deepinfra_api_key
+        key = config.bridge&.deepinfra_api_key.to_s
+        return "" if key.empty?
+        raise "Invalid bridge.deepinfra_api_key format" unless key.match?(/\A[A-Za-z0-9_-]+\z/)
+        key
+      end
+
+      def deepinfra_key_path = DEEPINFRA_KEY_PATH
+
+      def deepinfra_api_key_file_line
+        deepinfra_api_key.empty? ? "" : "DEEPINFRA_API_KEY_FILE=#{deepinfra_key_path}"
+      end
+
+      # Private to the dev user, whom the bridge runs as. Unset leaves any
+      # existing file alone: without the .env line the bridge never reads it.
+      def write_deepinfra_key_file
+        return if deepinfra_api_key.empty?
+        dir = File.dirname(deepinfra_key_path)
+        unless Dir.exist?(dir)
+          FileUtils.mkdir_p(dir)
+          # Whatever root's umask, the dev user must be able to reach the file.
+          File.chmod(0o755, dir)
+        end
+        shell.write_file(deepinfra_key_path, "#{deepinfra_api_key}\n", mode: 0o600, owner: "#{username}:#{username}")
+        ok "DeepInfra key file written"
       end
 
       # Optional order override; unset leaves the bridge default in charge.

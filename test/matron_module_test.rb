@@ -212,6 +212,23 @@ class MatronModuleTest < DevBoxer::Testing::ModuleTestCase
     end
   end
 
+  def test_deepinfra_key_directory_is_reachable_under_a_strict_umask
+    Dir.mktmpdir do |dir|
+      mod = build_matron({ "bridge" => { "deepinfra_api_key" => "test-deepinfra" } })
+      key_file = File.join(dir, "matron", "deepinfra-api-key")
+      mod.define_singleton_method(:deepinfra_key_path) { key_file }
+      old_umask = File.umask(0o077)
+      begin
+        mod.send(:write_deepinfra_key_file)
+      ensure
+        File.umask(old_umask)
+      end
+
+      assert_equal 0o755, File.stat(File.dirname(key_file)).mode & 0o777
+      assert_equal 0o600, File.stat(key_file).mode & 0o777
+    end
+  end
+
   def test_deepinfra_key_file_sits_beside_the_agent_token
     mod = build_matron({ "bridge" => { "deepinfra_api_key" => "test-deepinfra" } })
     assert_equal "DEEPINFRA_API_KEY_FILE=/etc/matron/deepinfra-api-key", mod.send(:deepinfra_api_key_file_line)

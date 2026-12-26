@@ -385,6 +385,12 @@ module DevBoxer
       # existing file alone: without the .env line the bridge never reads it.
       def write_deepinfra_key_file
         return if deepinfra_api_key.empty?
+        dir = File.dirname(deepinfra_key_path)
+        unless Dir.exist?(dir)
+          FileUtils.mkdir_p(dir)
+          # Whatever root's umask, the dev user must be able to reach the file.
+          File.chmod(0o755, dir)
+        end
         shell.write_file(deepinfra_key_path, "#{deepinfra_api_key}\n", mode: 0o600, owner: "#{username}:#{username}")
         ok "DeepInfra key file written"
       end

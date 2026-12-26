@@ -56,6 +56,11 @@ bridge:
   # summary key here. bridge.summary_anthropic_api_key is only a local
   # fallback; put it in secrets.yml, never this file.
   # summary_providers: journal,openai
+  # Optional: bridge.deepinfra_api_key makes the bridge offer DeepSeek models
+  # (through DeepInfra). Put it in secrets.yml, never this file. Setup writes
+  # it to /etc/matron/deepinfra-api-key (mode 0600, owned by the dev user) and
+  # points the bridge at that file. Removing the setting turns the models off
+  # but leaves the file; delete it by hand.
   # With enabled: true, voice notes sent from the Matron apps are transcribed
   # locally with whisper.cpp. Setup builds it from source and downloads the
   # model (small is ~470 MB), which adds a few minutes to a first run. A

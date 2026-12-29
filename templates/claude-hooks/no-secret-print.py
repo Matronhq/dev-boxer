@@ -37,7 +37,9 @@ SECRET_FILE = re.compile(
     r"id_(?:rsa|dsa|ecdsa|ed25519)\w*|[\w.*?+-]+\.(?:pem|key|p12|pfx)|\.secrets/[\w./-]*|"
     r"[\w.-]*secrets?(?:\.(?:json|txt|ya?ml|key|env|ini|conf))?|"
     # Android: Gradle builds read signing passwords from these properties files; .jks and .keystore hold the keys.
-    r"local\.properties|(?<!=)\*\.properties|[\w.*?+-]*(?:signing|keystore)[\w.*?+-]*\.properties|"
+    # *.properties takes in local.properties, but as the value of a search filter (-g, --include) it names no file.
+    r"local\.properties|(?<!=)(?<!-g )(?<!glob )(?<!include )\*\.properties|"
+    r"[\w.*?+-]*(?:signing|keystore)[\w.*?+-]*\.properties|"
     r"[\w.*?+-]+\.(?:jks|keystore)"
     r")(?=$|[\s'\";|)&>])",
     re.I,
@@ -73,6 +75,9 @@ WRAPPERS = {
 # Options that make grep or rg print more than the matching lines. The long ones are cut to the shortest spelling
 # GNU grep accepts.
 GREP_UNSAFE_FLAGS = set("vABC0123456789")  # a bare number is that many lines of context
+# Short options that take a value, whose letters are not flags: `rg -gsrc` has no -c in it. -e is read on its own.
+GREP_VALUE_FLAGS = set("ABCDdfm")
+RG_VALUE_FLAGS = set("ABCEMTdfgjmrt")
 GREP_UNSAFE_LONG = re.compile(r"--(?:inv|a|be|con|pass)")
 GREP_REGEXP_LONG = re.compile(r"--reg(?:e(?:xp?)?)?")
 GREP_EXACT_KEYS = re.compile(r"\^\(?((?:[A-Za-z0-9_]|\\\.)+(?:\|(?:[A-Za-z0-9_]|\\\.)+)*)\)?=(?:\.\*)?")
@@ -580,6 +585,7 @@ def inspect_formats(w):
 
 def exact_key_grep(w) -> bool:
     """grep that prints only keys named in full, each followed by '=' and none secret-looking."""
+    is_rg = w[0].endswith("rg")
     flags, longs, patterns, words = set(), set(), [], []
     args = iter(w[1:])
     for a in args:
@@ -597,14 +603,16 @@ def exact_key_grep(w) -> bool:
                     patterns.append(a[i:] or next(args, ""))
                     break
                 flags.add(flag)
-                if flag in "mf":
-                    break  # the rest of the word is its value
+                if flag in (RG_VALUE_FLAGS if is_rg else GREP_VALUE_FLAGS):
+                    if not a[i:]:
+                        next(args, "")  # its value is the next word
+                    break
         else:
             words.append(a)
     if flags & GREP_UNSAFE_FLAGS or any(GREP_UNSAFE_LONG.match(o) for o in longs):
         return False
     # Counts and file names only. rg's -L follows symlinks instead.
-    if flags & set("clq" if w[0].endswith("rg") else "clqL") or longs & {
+    if flags & set("clq" if is_rg else "clqL") or longs & {
         "--count", "--quiet", "--silent", "--files-with-matches",
     }:
         return True

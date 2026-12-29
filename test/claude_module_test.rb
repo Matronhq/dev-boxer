@@ -231,7 +231,10 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
       assert_equal "deny", secret_decision(command), command
     end
     ["cat .envrc", "ls *.jks", "cat .env* > all.txt", "cat .env* | cut -d= -f1", "grep -c x *.jks", "cat *.md",
-     "find . -name '*.pem' | head", "grep -rn --include='*.properties' kotlin ."].each do |command|
+     "find . -name '*.pem' | head", "grep -rn --include='*.properties' kotlin .",
+     # A search filter, however it is written, names no file.
+     "grep -rn --include '*.properties' kotlin .", "rg -g '*.properties' kotlin", "rg -g'*.properties' kotlin",
+     "rg --glob '*.properties' kotlin", "rg --iglob='*.properties' kotlin"].each do |command|
       assert_nil secret_decision(command), command
     end
   end
@@ -248,11 +251,16 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "grep -1 '^APP_ENV=' .env", "grep -n -C2 '^APP_ENV=' .env", "grep --inv '^APP_ENV=' .env",
      "rg --passthru '^APP_ENV=' .env",
      # The L is part of a pattern here, and in rg it follows symlinks: neither lists names only.
-     "grep -eURL .env", "rg -L foo .env"].each do |command|
+     "grep -eURL .env", "rg -L foo .env",
+     # The c, l and q here are in an option's value.
+     "rg -gsrc foo .env", "rg -rql foo .env", "rg -tsql foo .env", "rg -g src/lib foo .env", "grep -dskip foo .env",
+     # A value that looks like an exact key is not the pattern.
+     "rg -r '^A=' foo .env"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
     ["grep -E -e '^(APP_ENV)=' .env", "grep -E --regexp='^(APP_ENV)=' .env", "grep -E -e '^A=' -e '^B=' .env",
      "grep -E -- '^(APP_ENV)=' .env", "grep -Eh '^(A|B)=' .env", "grep -m1 '^APP_ENV=' .env",
+     "grep -m 1 '^APP_ENV=' .env", "rg -g '!vendor' '^APP_ENV=' .env", "rg -tsql -l foo .env",
      "rg -N '^APP_ENV=' .env", "rg -l foo .env", "grep -L foo .env", "grep -qf patterns .env"].each do |command|
       assert_nil secret_decision(command), command
     end

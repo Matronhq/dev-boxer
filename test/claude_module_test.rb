@@ -227,14 +227,17 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
   def test_secret_hook_covers_wildcard_names
     skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
     ["cat .env*", "cat .env.*", "cat .env?", "cat *.env", "cat *.pem", "cat ~/keys/*.key", "cat *.jks",
-     "cat *signing*.properties", "cat app+signing.properties", "cat *.properties"].each do |command|
+     "cat *signing*.properties", "cat app+signing.properties", "cat *.properties", "cat app/*.properties",
+     "cat include *.properties", "cat x-g *.properties", "sed -n 1,9p *.properties", "grep -n kotlin *.properties",
+     "rg -g '*.kts' kotlin *.properties", "grep -e kotlin *.properties", "grep -f words *.properties"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
     ["cat .envrc", "ls *.jks", "cat .env* > all.txt", "cat .env* | cut -d= -f1", "grep -c x *.jks", "cat *.md",
      "find . -name '*.pem' | head", "grep -rn --include='*.properties' kotlin .",
      # A search filter, however it is written, names no file.
      "grep -rn --include '*.properties' kotlin .", "rg -g '*.properties' kotlin", "rg -g'*.properties' kotlin",
-     "rg --glob '*.properties' kotlin", "rg --iglob='*.properties' kotlin"].each do |command|
+     "rg --glob '*.properties' kotlin", "rg --iglob='*.properties' kotlin", "rg -ng '*.properties' kotlin",
+     "rg -g  '*.properties' kotlin", "rg kotlin -g '*.properties' src", "grep -n '*.properties' README.md"].each do |command|
       assert_nil secret_decision(command), command
     end
   end
@@ -250,6 +253,9 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      # Lines around the match, and lines that do not match.
      "grep -1 '^APP_ENV=' .env", "grep -n -C2 '^APP_ENV=' .env", "grep --inv '^APP_ENV=' .env",
      "rg --passthru '^APP_ENV=' .env",
+     # The whole file as one line, or a dot that also matches line ends.
+     "grep -z '^APP_ENV=' .env", "grep --null-data '^APP_ENV=' .env", "rg -U --multiline-dotall '^APP_ENV=.*' .env",
+     "rg -c --json foo .env",
      # The L is part of a pattern here, and in rg it follows symlinks: neither lists names only.
      "grep -eURL .env", "rg -L foo .env",
      # The c, l and q here are in an option's value.

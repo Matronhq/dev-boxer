@@ -37,13 +37,13 @@ SECRET_FILE = re.compile(
     r"id_(?:rsa|dsa|ecdsa|ed25519)\w*|[\w.*?+-]+\.(?:pem|key|p12|pfx)|\.secrets/[\w./-]*|"
     r"[\w.-]*secrets?(?:\.(?:json|txt|ya?ml|key|env|ini|conf))?|"
     # Android: Gradle builds read signing passwords from these properties files; .jks and .keystore hold the keys.
-    # *.properties takes in local.properties, but as the value of a search filter (-g, --include) it names no file.
-    r"local\.properties|(?<!=)(?<!-g )(?<!glob )(?<!include )\*\.properties|"
-    r"[\w.*?+-]*(?:signing|keystore)[\w.*?+-]*\.properties|"
-    r"[\w.*?+-]+\.(?:jks|keystore)"
+    r"local\.properties|[\w.*?+-]*(?:signing|keystore)[\w.*?+-]*\.properties|[\w.*?+-]+\.(?:jks|keystore)"
     r")(?=$|[\s'\";|)&>])",
     re.I,
 )
+# Takes in local.properties, but is also an everyday search filter (`rg -g '*.properties'`), so it counts only as a file
+# that is read.
+ALL_PROPERTIES = re.compile(r"(?:.*/)?\*\.properties")
 SAFE_FILE = re.compile(r"\.env\.(?:example|dist|sample|template)$|\.env\.test$", re.I)
 READERS = {
     "cat", "tac", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "gawk",
@@ -74,11 +74,12 @@ WRAPPERS = {
 }
 # Options that make grep or rg print more than the matching lines. The long ones are cut to the shortest spelling
 # GNU grep accepts.
-GREP_UNSAFE_FLAGS = set("vABC0123456789")  # a bare number is that many lines of context
+GREP_UNSAFE_FLAGS = set("vzABC0123456789")  # -z makes the file one line; a bare number is that much context
 # Short options that take a value, whose letters are not flags: `rg -gsrc` has no -c in it. -e is read on its own.
 GREP_VALUE_FLAGS = set("ABCDdfm")
 RG_VALUE_FLAGS = set("ABCEMTdfgjmrt")
-GREP_UNSAFE_LONG = re.compile(r"--(?:inv|a|be|con|pass)")
+GREP_FILTERS_LONG = {"--glob", "--iglob", "--include", "--exclude", "--exclude-dir"}
+GREP_UNSAFE_LONG = re.compile(r"--(?:inv|a|be|con|pass|null-d|multiline-d|json)")
 GREP_REGEXP_LONG = re.compile(r"--reg(?:e(?:xp?)?)?")
 GREP_EXACT_KEYS = re.compile(r"\^\(?((?:[A-Za-z0-9_]|\\\.)+(?:\|(?:[A-Za-z0-9_]|\\\.)+)*)\)?=(?:\.\*)?")
 DENY_FILE = (
@@ -583,9 +584,9 @@ def inspect_formats(w):
     return out
 
 
-def exact_key_grep(w) -> bool:
-    """grep that prints only keys named in full, each followed by '=' and none secret-looking."""
-    is_rg = w[0].endswith("rg")
+def grep_args(w):
+    """A grep's or rg's short flags, long options, patterns and files, as the program itself tells them apart."""
+    takes_value = RG_VALUE_FLAGS if w[0].endswith("rg") else GREP_VALUE_FLAGS
     flags, longs, patterns, words = set(), set(), [], []
     args = iter(w[1:])
     for a in args:
@@ -595,31 +596,41 @@ def exact_key_grep(w) -> bool:
             name, given, value = a.partition("=")
             if GREP_REGEXP_LONG.fullmatch(name):
                 patterns.append(value if given else next(args, ""))
-            else:
-                longs.add(name)
+                continue
+            longs.add(name)
+            if name in GREP_FILTERS_LONG and not given:
+                next(args, "")
         elif a.startswith("-"):
             for i, flag in enumerate(a[1:], start=2):
                 if flag == "e":
                     patterns.append(a[i:] or next(args, ""))
                     break
                 flags.add(flag)
-                if flag in (RG_VALUE_FLAGS if is_rg else GREP_VALUE_FLAGS):
+                if flag in takes_value:
                     if not a[i:]:
                         next(args, "")  # its value is the next word
                     break
         else:
             words.append(a)
+    if not patterns and "f" not in flags and "--file" not in longs:
+        patterns, words = words[:1], words[1:]  # without -e or -f the first word is the pattern
+    return flags, longs, patterns, words
+
+
+def exact_key_grep(w) -> bool:
+    """grep that prints only keys named in full, each followed by '=' and none secret-looking."""
+    flags, longs, patterns, _ = grep_args(w)
     if flags & GREP_UNSAFE_FLAGS or any(GREP_UNSAFE_LONG.match(o) for o in longs):
         return False
     # Counts and file names only. rg's -L follows symlinks instead.
-    if flags & set("clq" if is_rg else "clqL") or longs & {
+    if flags & set("clq" if w[0].endswith("rg") else "clqL") or longs & {
         "--count", "--quiet", "--silent", "--files-with-matches",
     }:
         return True
     if "f" in flags or "--file" in longs:
         return False  # patterns this cannot see
-    # Any one pattern can print the whole file, so each must be exact. Without -e the first word is the pattern.
-    matches = [GREP_EXACT_KEYS.fullmatch(p) for p in patterns or words[:1]]
+    # Any one pattern can print the whole file, so each must be exact.
+    matches = [GREP_EXACT_KEYS.fullmatch(p) for p in patterns]
     return bool(matches) and all(m and not SECRETISH.search(m.group(1)) for m in matches)
 
 
@@ -1045,6 +1056,8 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             except ValueError:
                 every = w[1:]
             files = [f for f in SECRET_FILE.findall(unquoted(st) + " " + " ".join(every)) if not SAFE_FILE.search(f)]
+            read = grep_args(w)[3] if prog in ("grep", "egrep", "fgrep", "rg") else every
+            files += [f for f in read if ALL_PROPERTIES.fullmatch(f)]
             if not files:
                 continue
             if prog == "sed" and any(a.startswith("-i") or a == "--in-place" for a in w[1:]):

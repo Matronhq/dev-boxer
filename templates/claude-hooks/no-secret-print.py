@@ -75,6 +75,7 @@ WRAPPERS = {
 # Options that make grep or rg print more than the matching lines. The long ones are cut to the shortest spelling
 # GNU grep accepts.
 GREP_UNSAFE_FLAGS = set("vzABC0123456789")  # -z makes the file one line; a bare number is that much context
+RG_UNSAFE_FLAGS = set("vABC")  # its -z searches compressed files
 # Short options that take a value, whose letters are not flags: `rg -gsrc` has no -c in it. -e is read on its own.
 GREP_VALUE_FLAGS = set("ABCDdfm")
 RG_VALUE_FLAGS = set("ABCEMTdfgjmrt")
@@ -584,9 +585,13 @@ def inspect_formats(w):
     return out
 
 
+def is_rg(w) -> bool:
+    return posixpath.basename(w[0]) == "rg"
+
+
 def grep_args(w):
     """A grep's or rg's short flags, long options, patterns and files, as the program itself tells them apart."""
-    takes_value = RG_VALUE_FLAGS if w[0].endswith("rg") else GREP_VALUE_FLAGS
+    takes_value = RG_VALUE_FLAGS if is_rg(w) else GREP_VALUE_FLAGS
     flags, longs, patterns, words = set(), set(), [], []
     args = iter(w[1:])
     for a in args:
@@ -620,10 +625,10 @@ def grep_args(w):
 def exact_key_grep(w) -> bool:
     """grep that prints only keys named in full, each followed by '=' and none secret-looking."""
     flags, longs, patterns, _ = grep_args(w)
-    if flags & GREP_UNSAFE_FLAGS or any(GREP_UNSAFE_LONG.match(o) for o in longs):
+    if flags & (RG_UNSAFE_FLAGS if is_rg(w) else GREP_UNSAFE_FLAGS) or any(GREP_UNSAFE_LONG.match(o) for o in longs):
         return False
     # Counts and file names only. rg's -L follows symlinks instead.
-    if flags & set("clq" if w[0].endswith("rg") else "clqL") or longs & {
+    if flags & set("clq" if is_rg(w) else "clqL") or longs & {
         "--count", "--quiet", "--silent", "--files-with-matches",
     }:
         return True
@@ -1056,7 +1061,9 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             except ValueError:
                 every = w[1:]
             files = [f for f in SECRET_FILE.findall(unquoted(st) + " " + " ".join(every)) if not SAFE_FILE.search(f)]
-            read = grep_args(w)[3] if prog in ("grep", "egrep", "fgrep", "rg") else every
+            read = every
+            if prog in ("grep", "egrep", "fgrep", "rg"):
+                read = grep_args(w)[3] + re.findall(r"<\s*([^\s<>|&;()]+)", unquoted(st))  # its files, and `< file`
             files += [f for f in read if ALL_PROPERTIES.fullmatch(f)]
             if not files:
                 continue

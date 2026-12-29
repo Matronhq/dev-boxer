@@ -229,7 +229,9 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     ["cat .env*", "cat .env.*", "cat .env?", "cat *.env", "cat *.pem", "cat ~/keys/*.key", "cat *.jks",
      "cat *signing*.properties", "cat app+signing.properties", "cat *.properties", "cat app/*.properties",
      "cat include *.properties", "cat x-g *.properties", "sed -n 1,9p *.properties", "grep -n kotlin *.properties",
-     "rg -g '*.kts' kotlin *.properties", "grep -e kotlin *.properties", "grep -f words *.properties"].each do |command|
+     "rg -g '*.kts' kotlin *.properties", "grep -e kotlin *.properties", "grep -f words *.properties",
+     "egrep -E kotlin *.properties", "fgrep -r kotlin *.properties", "/usr/bin/egrep -T kotlin *.properties",
+     "grep kotlin < *.properties", "grep kotlin <app/*.properties", "rg kotlin 0< *.properties"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
     ["cat .envrc", "ls *.jks", "cat .env* > all.txt", "cat .env* | cut -d= -f1", "grep -c x *.jks", "cat *.md",
@@ -237,7 +239,8 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      # A search filter, however it is written, names no file.
      "grep -rn --include '*.properties' kotlin .", "rg -g '*.properties' kotlin", "rg -g'*.properties' kotlin",
      "rg --glob '*.properties' kotlin", "rg --iglob='*.properties' kotlin", "rg -ng '*.properties' kotlin",
-     "rg -g  '*.properties' kotlin", "rg kotlin -g '*.properties' src", "grep -n '*.properties' README.md"].each do |command|
+     "rg -g  '*.properties' kotlin", "rg kotlin -g '*.properties' src", "grep -n '*.properties' README.md",
+     "grep '< *.properties' README.md", "grep '*.properties' < README.md"].each do |command|
       assert_nil secret_decision(command), command
     end
   end
@@ -267,6 +270,7 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     ["grep -E -e '^(APP_ENV)=' .env", "grep -E --regexp='^(APP_ENV)=' .env", "grep -E -e '^A=' -e '^B=' .env",
      "grep -E -- '^(APP_ENV)=' .env", "grep -Eh '^(A|B)=' .env", "grep -m1 '^APP_ENV=' .env",
      "grep -m 1 '^APP_ENV=' .env", "rg -g '!vendor' '^APP_ENV=' .env", "rg -tsql -l foo .env",
+     "rg -z '^APP_ENV=' .env", "rg -zl foo .env",
      "rg -N '^APP_ENV=' .env", "rg -l foo .env", "grep -L foo .env", "grep -qf patterns .env"].each do |command|
       assert_nil secret_decision(command), command
     end

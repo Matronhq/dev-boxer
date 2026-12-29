@@ -231,7 +231,9 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      "cat include *.properties", "cat x-g *.properties", "sed -n 1,9p *.properties", "grep -n kotlin *.properties",
      "rg -g '*.kts' kotlin *.properties", "grep -e kotlin *.properties", "grep -f words *.properties",
      "egrep -E kotlin *.properties", "fgrep -r kotlin *.properties", "/usr/bin/egrep -T kotlin *.properties",
-     "grep kotlin < *.properties", "grep kotlin <app/*.properties", "rg kotlin 0< *.properties"].each do |command|
+     "grep kotlin < *.properties", "grep kotlin <app/*.properties", "rg kotlin 0< *.properties",
+     "grep kotlin <> *.properties", "rg kotlin 0<>*.properties", %(grep kotlin < "my app"/*.properties),
+     "grep kotlin < my\\ app/*.properties", "grep kotlin < 'app'/*.properties"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
     ["cat .envrc", "ls *.jks", "cat .env* > all.txt", "cat .env* | cut -d= -f1", "grep -c x *.jks", "cat *.md",
@@ -264,13 +266,13 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      # The c, l and q here are in an option's value.
      "rg -gsrc foo .env", "rg -rql foo .env", "rg -tsql foo .env", "rg -g src/lib foo .env", "grep -dskip foo .env",
      # A value that looks like an exact key is not the pattern.
-     "rg -r '^A=' foo .env"].each do |command|
+     "rg -r '^A=' foo .env", "rg --replace '^A=' foo .env", "grep --label '^A=' foo .env"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
     ["grep -E -e '^(APP_ENV)=' .env", "grep -E --regexp='^(APP_ENV)=' .env", "grep -E -e '^A=' -e '^B=' .env",
      "grep -E -- '^(APP_ENV)=' .env", "grep -Eh '^(A|B)=' .env", "grep -m1 '^APP_ENV=' .env",
      "grep -m 1 '^APP_ENV=' .env", "rg -g '!vendor' '^APP_ENV=' .env", "rg -tsql -l foo .env",
-     "rg -z '^APP_ENV=' .env", "rg -zl foo .env",
+     "rg -z '^APP_ENV=' .env", "rg -zl foo .env", "grep --max-count 1 '^APP_ENV=' .env",
      "rg -N '^APP_ENV=' .env", "rg -l foo .env", "grep -L foo .env", "grep -qf patterns .env"].each do |command|
       assert_nil secret_decision(command), command
     end

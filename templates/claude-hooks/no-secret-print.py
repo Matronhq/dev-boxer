@@ -79,7 +79,15 @@ RG_UNSAFE_FLAGS = set("vABC")  # its -z searches compressed files
 # Short options that take a value, whose letters are not flags: `rg -gsrc` has no -c in it. -e is read on its own.
 GREP_VALUE_FLAGS = set("ABCDdfm")
 RG_VALUE_FLAGS = set("ABCEMTdfgjmrt")
-GREP_FILTERS_LONG = {"--glob", "--iglob", "--include", "--exclude", "--exclude-dir"}
+# Long options whose value may be the next word, for either program. --color is left out: grep's takes only `=`.
+GREP_VALUE_LONG = {
+    "--binary-files", "--colors", "--devices", "--dfa-size-limit", "--directories", "--encoding", "--engine", "--exclude",
+    "--exclude-dir", "--exclude-from", "--field-context-separator", "--field-match-separator", "--file", "--generate",
+    "--glob", "--group-separator", "--hostname-bin", "--hyperlink-format", "--iglob", "--ignore-file", "--include",
+    "--label", "--max-columns", "--max-count", "--max-depth", "--max-filesize", "--path-separator", "--pre",
+    "--pre-glob", "--regex-size-limit", "--replace", "--sort", "--sortr", "--threads", "--type", "--type-add",
+    "--type-clear", "--type-not",
+}
 GREP_UNSAFE_LONG = re.compile(r"--(?:inv|a|be|con|pass|null-d|multiline-d|json)")
 GREP_REGEXP_LONG = re.compile(r"--reg(?:e(?:xp?)?)?")
 GREP_EXACT_KEYS = re.compile(r"\^\(?((?:[A-Za-z0-9_]|\\\.)+(?:\|(?:[A-Za-z0-9_]|\\\.)+)*)\)?=(?:\.\*)?")
@@ -184,6 +192,16 @@ def masked(stage: str) -> str:
             out.append(c)
         i += 1
     return "".join(out)
+
+
+def stdin_files(stage: str):
+    """The files a stage opens with `<` or `<>`, with their quotes removed."""
+    # masked() keeps every character's place, so a target found in it is cut from the stage at the same place.
+    spans = [m.span(1) for m in re.finditer(r"<>?\s*([^\s<>|&;()]+)", masked(stage))]
+    try:
+        return ["".join(shlex.split(stage[start:end])) for start, end in spans]
+    except ValueError:
+        return []
 
 
 KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "coproc"}
@@ -603,7 +621,7 @@ def grep_args(w):
                 patterns.append(value if given else next(args, ""))
                 continue
             longs.add(name)
-            if name in GREP_FILTERS_LONG and not given:
+            if name in GREP_VALUE_LONG and not given:
                 next(args, "")
         elif a.startswith("-"):
             for i, flag in enumerate(a[1:], start=2):
@@ -1063,7 +1081,7 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             files = [f for f in SECRET_FILE.findall(unquoted(st) + " " + " ".join(every)) if not SAFE_FILE.search(f)]
             read = every
             if prog in ("grep", "egrep", "fgrep", "rg"):
-                read = grep_args(w)[3] + re.findall(r"<\s*([^\s<>|&;()]+)", unquoted(st))  # its files, and `< file`
+                read = grep_args(w)[3] + stdin_files(st)
             files += [f for f in read if ALL_PROPERTIES.fullmatch(f)]
             if not files:
                 continue

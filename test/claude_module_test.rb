@@ -204,6 +204,26 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_nil secret_decision(%(sed -e 's/^A=.*/A=b/' "$S/.env" > "$D/.env"))
   end
 
+  def test_secret_hook_covers_android_signing_files
+    skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
+    # local.properties is where the Android SDK path lives, so it gets opened often, and signing passwords sit beside it.
+    ["cat local.properties", "cat ~/app/local.properties", "cd app && head -5 local.properties | sort",
+     "grep PASSWORD local.properties", "cat signing.properties", "sed -n 1,9p ~/keys/app-signing.properties",
+     "cat app/keystore.properties", "strings release.jks", "xxd ~/.android/debug.keystore",
+     %(grep -E '^(STORE_PASSWORD)=' local.properties), %q(grep -E '^(sdk\.dir|release\.password)=' local.properties),
+     # An unescaped dot matches any character, so the key is not spelled out.
+     %(grep -E '^(sdk.dir)=' local.properties), %q(grep -E '^(sdk\.)' local.properties)].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    [%q(grep -E '^(sdk\.dir)=' local.properties), %q(grep '^sdk\.dir=' local.properties),
+     "cut -d= -f1 local.properties", "grep -c = local.properties", "cp local.properties ../other/",
+     "echo 'sdk.dir=/opt/android' > local.properties", "ls -la local.properties release.jks",
+     "keytool -list -keystore release.jks", "cat gradle.properties", "cat gradle/wrapper/gradle-wrapper.properties",
+     "cat local.properties.example"].each do |command|
+      assert_nil secret_decision(command), command
+    end
+  end
+
   def test_secret_hook_reads_redirect_targets_as_the_shell_does
     skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
     # A quoted terminal device is still a terminal, and so is a file descriptor; the last redirect wins.

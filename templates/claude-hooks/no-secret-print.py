@@ -7,14 +7,16 @@ COMPOSER_GITHUB_TOKEN.
 
 Blocks, unless the output provably goes somewhere other than the transcript:
   * reading a secret-bearing file (.env*, auth.json, .netrc, *.pem, id_rsa*, credentials, .secrets/...,
-    secrets.json, secret.txt) with a printing tool (cat, grep, sed, awk, head, tail, ...);
+    secrets.json, secret.txt, or Android's local.properties, *signing*.properties, *keystore*.properties, *.jks
+    and *.keystore) with a printing tool (cat, grep, sed, awk, head, tail, ...);
   * dumping the environment (bare `env` / `printenv` / `export -p` / `set`, or printenv of a secret-like name);
   * `docker compose config` and `docker inspect` without a narrowing flag (both print resolved env values), and a
     `docker inspect --format` that prints the environment or the whole object.
 
 Allowed forms:
-  * exact-key reads: grep -E '^(KEY_ONE|KEY_TWO)=' file, where every key is spelled out and followed by "=",
-    and no key looks secret (TOKEN, SECRET, PASSWORD, KEY, DSN, AUTH, CREDENTIAL, PRIVATE);
+  * exact-key reads: grep -E '^(KEY_ONE|KEY_TWO)=' file, where every key is spelled out (a dot in it escaped, as in
+    sdk\\.dir) and followed by "=", and no key looks secret (TOKEN, SECRET, PASSWORD, KEY, DSN, AUTH, CREDENTIAL,
+    PRIVATE);
   * counts and names only: grep -c/-l/-q, `| cut -d= -f1`, `| wc`, `| sha256sum`/`md5sum`;
   * sourcing (`. file`, `source file`, `--env-file file`), copying, chmod, and editing in place (sed -i);
   * any reader whose stdout is redirected to a file (not to a terminal device, stderr or a file descriptor).
@@ -31,7 +33,9 @@ import sys
 SECRET_FILE = re.compile(
     r"(?:^|[\s/'\"=:])("
     r"\.env(?:\.[\w.-]+)?|[\w.-]+\.env|auth\.json|\.netrc|\.pgpass|[\w.-]*credentials(?:\.json)?|"
-    r"id_(?:rsa|dsa|ecdsa|ed25519)\w*|[\w.-]+\.(?:pem|key|p12|pfx)|\.secrets/[\w./-]*|[\w.-]*secrets?(?:\.(?:json|txt|ya?ml|key|env|ini|conf))?"
+    r"id_(?:rsa|dsa|ecdsa|ed25519)\w*|[\w.-]+\.(?:pem|key|p12|pfx)|\.secrets/[\w./-]*|[\w.-]*secrets?(?:\.(?:json|txt|ya?ml|key|env|ini|conf))?|"
+    # Android: Gradle builds read signing passwords from these properties files; .jks and .keystore hold the keys.
+    r"local\.properties|[\w.-]*(?:signing|keystore)[\w.-]*\.properties|[\w.-]+\.(?:jks|keystore)"
     r")(?=$|[\s'\";|)&>])",
     re.I,
 )
@@ -576,7 +580,7 @@ def exact_key_grep(w) -> bool:
     args = [a for a in w[1:] if not a.startswith("-")]
     if not args:
         return False
-    m = re.fullmatch(r"\^\(?([A-Za-z0-9_]+(?:\|[A-Za-z0-9_]+)*)\)?=(?:\.\*)?", args[0])
+    m = re.fullmatch(r"\^\(?((?:[A-Za-z0-9_]|\\\.)+(?:\|(?:[A-Za-z0-9_]|\\\.)+)*)\)?=(?:\.\*)?", args[0])
     if not m:
         return False
     return not any(SECRETISH.search(k) for k in m.group(1).split("|"))

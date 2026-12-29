@@ -224,6 +224,40 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     end
   end
 
+  def test_secret_hook_covers_wildcard_names
+    skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
+    ["cat .env*", "cat .env.*", "cat .env?", "cat *.env", "cat *.pem", "cat ~/keys/*.key", "cat *.jks",
+     "cat *signing*.properties", "cat app+signing.properties", "cat *.properties"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    ["cat .envrc", "ls *.jks", "cat .env* > all.txt", "cat .env* | cut -d= -f1", "grep -c x *.jks", "cat *.md",
+     "find . -name '*.pem' | head", "grep -rn --include='*.properties' kotlin ."].each do |command|
+      assert_nil secret_decision(command), command
+    end
+  end
+
+  def test_secret_hook_reads_every_pattern_given_to_grep
+    skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
+    # A second pattern, from an option or a file, can print the whole file.
+    ["grep -E -e '^(APP_ENV)=' -e '.*' .env", "grep -E '^(APP_ENV)=' -e '.*' .env",
+     "grep -E -e'.*' '^(APP_ENV)=' .env", "grep -Ee '.*' '^(APP_ENV)=' .env",
+     "grep -E '^(APP_ENV)=' --regexp='.*' .env", "grep -E '^(APP_ENV)=' .env --regex '.*'",
+     "grep -E -e '^(APP_ENV|API_TOKEN)=' .env", "grep -E '^(APP_ENV)=' -f patterns .env",
+     "grep -Efpatterns '^(APP_ENV)=' .env", "grep --file=patterns '^(APP_ENV)=' .env",
+     # Lines around the match, and lines that do not match.
+     "grep -1 '^APP_ENV=' .env", "grep -n -C2 '^APP_ENV=' .env", "grep --inv '^APP_ENV=' .env",
+     "rg --passthru '^APP_ENV=' .env",
+     # The L is part of a pattern here, and in rg it follows symlinks: neither lists names only.
+     "grep -eURL .env", "rg -L foo .env"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    ["grep -E -e '^(APP_ENV)=' .env", "grep -E --regexp='^(APP_ENV)=' .env", "grep -E -e '^A=' -e '^B=' .env",
+     "grep -E -- '^(APP_ENV)=' .env", "grep -Eh '^(A|B)=' .env", "grep -m1 '^APP_ENV=' .env",
+     "rg -N '^APP_ENV=' .env", "rg -l foo .env", "grep -L foo .env", "grep -qf patterns .env"].each do |command|
+      assert_nil secret_decision(command), command
+    end
+  end
+
   def test_secret_hook_reads_redirect_targets_as_the_shell_does
     skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
     # A quoted terminal device is still a terminal, and so is a file descriptor; the last redirect wins.

@@ -50,6 +50,22 @@ class DockerModuleTest < Minitest::Test
     refute_includes script, "ctr "
   end
 
+  def test_prune_script_cleans_everything_unused_except_volumes
+    mod = build_module("docker" => { "prune" => { "interval" => 2, "keep_until" => 4 } })
+    written = {}
+    File.stub(:write, ->(path, content) { written[path] = content }) do
+      File.stub(:chmod, ->(_mode, _path) { 1 }) do
+        mod.send(:write_prune_script)
+      end
+    end
+
+    commands = written.fetch("/usr/local/bin/docker-prune.sh").lines.map(&:strip).grep(/\Adocker /)
+    # A volume whose container is gone still holds data, such as a database
+    # someone means to reattach.
+    assert_empty commands.grep(/volume/)
+    assert_equal %w[container image network builder], commands.grep(/ prune /).map { |c| c.split[1] }
+  end
+
   def test_reinstalls_when_the_cli_exists_but_the_engine_package_does_not
     recorded = []
     shell = DevBoxer::Shell.new(runner: ->(cmd, _opts = {}) {

@@ -7,14 +7,16 @@ COMPOSER_GITHUB_TOKEN.
 
 Blocks, unless the output provably goes somewhere other than the transcript:
   * reading a secret-bearing file (.env*, auth.json, .netrc, *.pem, id_rsa*, credentials, .secrets/...,
-    secrets.json, secret.txt) with a printing tool (cat, grep, sed, awk, head, tail, ...);
+    secrets.json, secret.txt, or Android's local.properties, *signing*.properties, *keystore*.properties, *.jks
+    and *.keystore) with a printing tool (cat, grep, sed, awk, head, tail, ...), wildcard names (.env*) included;
   * dumping the environment (bare `env` / `printenv` / `export -p` / `set`, or printenv of a secret-like name);
   * `docker compose config` and `docker inspect` without a narrowing flag (both print resolved env values), and a
     `docker inspect --format` that prints the environment or the whole object.
 
 Allowed forms:
-  * exact-key reads: grep -E '^(KEY_ONE|KEY_TWO)=' file, where every key is spelled out and followed by "=",
-    and no key looks secret (TOKEN, SECRET, PASSWORD, KEY, DSN, AUTH, CREDENTIAL, PRIVATE);
+  * exact-key reads: grep -E '^(KEY_ONE|KEY_TWO)=' file, where every key is spelled out (a dot in it escaped, as in
+    sdk\\.dir) and followed by "=", and no key looks secret (TOKEN, SECRET, PASSWORD, KEY, DSN, AUTH, CREDENTIAL,
+    PRIVATE);
   * counts and names only: grep -c/-l/-q, `| cut -d= -f1`, `| wc`, `| sha256sum`/`md5sum`;
   * sourcing (`. file`, `source file`, `--env-file file`), copying, chmod, and editing in place (sed -i);
   * any reader whose stdout is redirected to a file (not to a terminal device, stderr or a file descriptor).
@@ -28,13 +30,20 @@ import re
 import shlex
 import sys
 
+# Names may be spelled with a wildcard (`cat .env*`, `cat *.pem`), which the shell fills in only after this has looked.
 SECRET_FILE = re.compile(
     r"(?:^|[\s/'\"=:])("
-    r"\.env(?:\.[\w.-]+)?|[\w.-]+\.env|auth\.json|\.netrc|\.pgpass|[\w.-]*credentials(?:\.json)?|"
-    r"id_(?:rsa|dsa|ecdsa|ed25519)\w*|[\w.-]+\.(?:pem|key|p12|pfx)|\.secrets/[\w./-]*|[\w.-]*secrets?(?:\.(?:json|txt|ya?ml|key|env|ini|conf))?"
+    r"\.env(?:\.[\w.*?-]+|[*?]+)?|[\w.*?+-]+\.env|auth\.json|\.netrc|\.pgpass|[\w.-]*credentials(?:\.json)?|"
+    r"id_(?:rsa|dsa|ecdsa|ed25519)\w*|[\w.*?+-]+\.(?:pem|key|p12|pfx)|\.secrets/[\w./-]*|"
+    r"[\w.-]*secrets?(?:\.(?:json|txt|ya?ml|key|env|ini|conf))?|"
+    # Android: Gradle builds read signing passwords from these properties files; .jks and .keystore hold the keys.
+    r"local\.properties|[\w.*?+-]*(?:signing|keystore)[\w.*?+-]*\.properties|[\w.*?+-]+\.(?:jks|keystore)"
     r")(?=$|[\s'\";|)&>])",
     re.I,
 )
+# Takes in local.properties, but is also an everyday search filter (`rg -g '*.properties'`), so it counts only as a file
+# that is read.
+ALL_PROPERTIES = re.compile(r"(?:.*/)?\*\.properties")
 SAFE_FILE = re.compile(r"\.env\.(?:example|dist|sample|template)$|\.env\.test$", re.I)
 READERS = {
     "cat", "tac", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "sed", "awk", "gawk",
@@ -63,7 +72,28 @@ WRAPPERS = {
               "--max-procs", "--max-chars", "--process-slot-var"},
     "nohup": set(), "command": set(), "builtin": set(), "exec": set(),
 }
-GREP_UNSAFE_OPTS = re.compile(r"^-(?:[a-zA-Z]*[vABC]|-invert-match|-after-context|-before-context|-context)")
+# Options that make grep or rg print more than the matching lines. The long ones are cut to the shortest spelling
+# GNU grep accepts.
+GREP_UNSAFE_FLAGS = set("vzABC0123456789")  # -z makes the file one line; a bare number is that much context
+RG_UNSAFE_FLAGS = set("vABC")  # its -z searches compressed files
+# Short options that take a value, whose letters are not flags: `rg -gsrc` has no -c in it. -e is read on its own.
+GREP_VALUE_FLAGS = set("ABCDXdfm")
+RG_VALUE_FLAGS = set("ABCEGMTdfgjmrt")
+# Long options whose value may be the next word, beside those the unsafe list refuses (GNU grep 3.12, ripgrep 16).
+GREP_VALUE_LONG = {
+    "--binary-files", "--devices", "--directories", "--exclude", "--exclude-dir", "--exclude-from", "--file",
+    "--group-separator", "--include", "--label", "--max-count",
+}
+RG_VALUE_LONG = {
+    "--color", "--colors", "--dfa-size-limit", "--encoding", "--engine", "--field-context-separator",
+    "--field-match-separator", "--file", "--generate", "--glob", "--glob-not", "--hostname-bin", "--hyperlink-format",
+    "--iglob", "--ignore-file", "--in", "--in0", "--max-bytes", "--max-columns", "--max-count", "--max-depth",
+    "--max-filesize", "--maxdepth", "--path-separator", "--pre", "--pre-glob", "--regex-size-limit", "--replace",
+    "--sort", "--sortr", "--threads", "--type", "--type-add", "--type-clear", "--type-not",
+}
+GREP_UNSAFE_LONG = re.compile(r"--(?:inv|a|be|con|pass|null-d|multiline-d|json)")
+GREP_REGEXP_LONG = re.compile(r"--reg(?:e(?:xp?)?)?")
+GREP_EXACT_KEYS = re.compile(r"\^\(?((?:[A-Za-z0-9_]|\\\.)+(?:\|(?:[A-Za-z0-9_]|\\\.)+)*)\)?=(?:\.\*)?")
 DENY_FILE = (
     "Blocked: this would print the contents of {f}, which may hold secrets. "
     "Read only exact, non-secret keys, each spelled out and followed by '=' "
@@ -165,6 +195,16 @@ def masked(stage: str) -> str:
             out.append(c)
         i += 1
     return "".join(out)
+
+
+def stdin_files(stage: str):
+    """The files a stage opens with `<` or `<>`, with their quotes removed."""
+    # masked() keeps every character's place, so a target found in it is cut from the stage at the same place.
+    spans = [m.span(1) for m in re.finditer(r"<>?\s*([^\s<>|&;()]+)", masked(stage))]
+    try:
+        return ["".join(shlex.split(stage[start:end])) for start, end in spans]
+    except ValueError:
+        return []
 
 
 KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "coproc"}
@@ -566,20 +606,60 @@ def inspect_formats(w):
     return out
 
 
+def is_rg(w) -> bool:
+    return posixpath.basename(w[0]) == "rg"
+
+
+def grep_args(w):
+    """A grep's or rg's short flags, long options, patterns and files, as the program itself tells them apart."""
+    takes_value, long_takes_value = (
+        (RG_VALUE_FLAGS, RG_VALUE_LONG) if is_rg(w) else (GREP_VALUE_FLAGS, GREP_VALUE_LONG)
+    )
+    flags, longs, patterns, words = set(), set(), [], []
+    args = iter(w[1:])
+    for a in args:
+        if a == "--":
+            words.extend(args)
+        elif a.startswith("--"):
+            name, given, value = a.partition("=")
+            if GREP_REGEXP_LONG.fullmatch(name):
+                patterns.append(value if given else next(args, ""))
+                continue
+            longs.add(name)
+            if name in long_takes_value and not given:
+                next(args, "")
+        elif a.startswith("-"):
+            for i, flag in enumerate(a[1:], start=2):
+                if flag == "e":
+                    patterns.append(a[i:] or next(args, ""))
+                    break
+                flags.add(flag)
+                if flag in takes_value:
+                    if not a[i:]:
+                        next(args, "")  # its value is the next word
+                    break
+        else:
+            words.append(a)
+    if not patterns and "f" not in flags and "--file" not in longs:
+        patterns, words = words[:1], words[1:]  # without -e or -f the first word is the pattern
+    return flags, longs, patterns, words
+
+
 def exact_key_grep(w) -> bool:
     """grep that prints only keys named in full, each followed by '=' and none secret-looking."""
-    opts = [a for a in w[1:] if a.startswith("-")]
-    if any(GREP_UNSAFE_OPTS.match(o) for o in opts):
+    flags, longs, patterns, _ = grep_args(w)
+    if flags & (RG_UNSAFE_FLAGS if is_rg(w) else GREP_UNSAFE_FLAGS) or any(GREP_UNSAFE_LONG.match(o) for o in longs):
         return False
-    if any(re.match(r"^-[a-zA-Z]*[clqL]", o) or o in ("--count", "--quiet", "--silent", "--files-with-matches") for o in opts):
+    # Counts and file names only. rg's -L follows symlinks instead.
+    if flags & set("clq" if is_rg(w) else "clqL") or longs & {
+        "--count", "--quiet", "--silent", "--files-with-matches",
+    }:
         return True
-    args = [a for a in w[1:] if not a.startswith("-")]
-    if not args:
-        return False
-    m = re.fullmatch(r"\^\(?([A-Za-z0-9_]+(?:\|[A-Za-z0-9_]+)*)\)?=(?:\.\*)?", args[0])
-    if not m:
-        return False
-    return not any(SECRETISH.search(k) for k in m.group(1).split("|"))
+    if "f" in flags or "--file" in longs:
+        return False  # patterns this cannot see
+    # Any one pattern can print the whole file, so each must be exact.
+    matches = [GREP_EXACT_KEYS.fullmatch(p) for p in patterns]
+    return bool(matches) and all(m and not SECRETISH.search(m.group(1)) for m in matches)
 
 
 BACKSLASH = chr(92)
@@ -1004,6 +1084,10 @@ def check_commands(cmd: str, outer_safe: bool, outer_hashed: bool, depth: int = 
             except ValueError:
                 every = w[1:]
             files = [f for f in SECRET_FILE.findall(unquoted(st) + " " + " ".join(every)) if not SAFE_FILE.search(f)]
+            read = every
+            if prog in ("grep", "egrep", "fgrep", "rg"):
+                read = grep_args(w)[3] + stdin_files(st)
+            files += [f for f in read if ALL_PROPERTIES.fullmatch(f)]
             if not files:
                 continue
             if prog == "sed" and any(a.startswith("-i") or a == "--in-place" for a in w[1:]):

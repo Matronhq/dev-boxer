@@ -204,6 +204,82 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
     assert_nil secret_decision(%(sed -e 's/^A=.*/A=b/' "$S/.env" > "$D/.env"))
   end
 
+  def test_secret_hook_covers_android_signing_files
+    skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
+    # local.properties is where the Android SDK path lives, so it gets opened often, and signing passwords sit beside it.
+    ["cat local.properties", "cat ~/app/local.properties", "cd app && head -5 local.properties | sort",
+     "grep PASSWORD local.properties", "cat signing.properties", "sed -n 1,9p ~/keys/app-signing.properties",
+     "cat app/keystore.properties", "strings release.jks", "xxd ~/.android/debug.keystore",
+     %(grep -E '^(STORE_PASSWORD)=' local.properties), %q(grep -E '^(sdk\.dir|release\.password)=' local.properties),
+     # An unescaped dot matches any character, so the key is not spelled out.
+     %(grep -E '^(sdk.dir)=' local.properties), %q(grep -E '^(sdk\.)' local.properties)].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    [%q(grep -E '^(sdk\.dir)=' local.properties), %q(grep '^sdk\.dir=' local.properties),
+     "cut -d= -f1 local.properties", "grep -c = local.properties", "cp local.properties ../other/",
+     "echo 'sdk.dir=/opt/android' > local.properties", "ls -la local.properties release.jks",
+     "keytool -list -keystore release.jks", "cat gradle.properties", "cat gradle/wrapper/gradle-wrapper.properties",
+     "cat local.properties.example"].each do |command|
+      assert_nil secret_decision(command), command
+    end
+  end
+
+  def test_secret_hook_covers_wildcard_names
+    skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
+    ["cat .env*", "cat .env.*", "cat .env?", "cat *.env", "cat *.pem", "cat ~/keys/*.key", "cat *.jks",
+     "cat *signing*.properties", "cat app+signing.properties", "cat *.properties", "cat app/*.properties",
+     "cat include *.properties", "cat x-g *.properties", "sed -n 1,9p *.properties", "grep -n kotlin *.properties",
+     "rg -g '*.kts' kotlin *.properties", "grep -e kotlin *.properties", "grep -f words *.properties",
+     "egrep -E kotlin *.properties", "fgrep -r kotlin *.properties", "/usr/bin/egrep -T kotlin *.properties",
+     "grep kotlin < *.properties", "grep kotlin <app/*.properties", "rg kotlin 0< *.properties",
+     "grep kotlin <> *.properties", "rg kotlin 0<>*.properties", %(grep kotlin < "my app"/*.properties),
+     "grep kotlin < my\\ app/*.properties", "grep kotlin < 'app'/*.properties"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    ["cat .envrc", "ls *.jks", "cat .env* > all.txt", "cat .env* | cut -d= -f1", "grep -c x *.jks", "cat *.md",
+     "find . -name '*.pem' | head", "grep -rn --include='*.properties' kotlin .",
+     # A search filter, however it is written, names no file.
+     "grep -rn --include '*.properties' kotlin .", "rg -g '*.properties' kotlin", "rg -g'*.properties' kotlin",
+     "rg --glob '*.properties' kotlin", "rg --iglob='*.properties' kotlin", "rg -ng '*.properties' kotlin",
+     "rg -g  '*.properties' kotlin", "rg kotlin -g '*.properties' src", "grep -n '*.properties' README.md",
+     "grep '< *.properties' README.md", "grep '*.properties' < README.md"].each do |command|
+      assert_nil secret_decision(command), command
+    end
+  end
+
+  def test_secret_hook_reads_every_pattern_given_to_grep
+    skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
+    # A second pattern, from an option or a file, can print the whole file.
+    ["grep -E -e '^(APP_ENV)=' -e '.*' .env", "grep -E '^(APP_ENV)=' -e '.*' .env",
+     "grep -E -e'.*' '^(APP_ENV)=' .env", "grep -Ee '.*' '^(APP_ENV)=' .env",
+     "grep -E '^(APP_ENV)=' --regexp='.*' .env", "grep -E '^(APP_ENV)=' .env --regex '.*'",
+     "grep -E -e '^(APP_ENV|API_TOKEN)=' .env", "grep -E '^(APP_ENV)=' -f patterns .env",
+     "grep -Efpatterns '^(APP_ENV)=' .env", "grep --file=patterns '^(APP_ENV)=' .env",
+     # Lines around the match, and lines that do not match.
+     "grep -1 '^APP_ENV=' .env", "grep -n -C2 '^APP_ENV=' .env", "grep --inv '^APP_ENV=' .env",
+     "rg --passthru '^APP_ENV=' .env",
+     # The whole file as one line, or a dot that also matches line ends.
+     "grep -z '^APP_ENV=' .env", "grep --null-data '^APP_ENV=' .env", "rg -U --multiline-dotall '^APP_ENV=.*' .env",
+     "rg -c --json foo .env",
+     # The L is part of a pattern here, and in rg it follows symlinks: neither lists names only.
+     "grep -eURL .env", "rg -L foo .env",
+     # The c, l and q here are in an option's value.
+     "rg -gsrc foo .env", "rg -rql foo .env", "rg -tsql foo .env", "rg -g src/lib foo .env", "grep -dskip foo .env",
+     # A value that looks like an exact key is not the pattern.
+     "rg -r '^A=' foo .env", "rg --replace '^A=' foo .env", "grep --label '^A=' foo .env",
+     "rg --glob-not '^A=' foo .env", "rg -G '^A=' foo .env", "rg --in '^A=' foo .env"].each do |command|
+      assert_equal "deny", secret_decision(command), command
+    end
+    ["grep -E -e '^(APP_ENV)=' .env", "grep -E --regexp='^(APP_ENV)=' .env", "grep -E -e '^A=' -e '^B=' .env",
+     "grep -E -- '^(APP_ENV)=' .env", "grep -Eh '^(A|B)=' .env", "grep -m1 '^APP_ENV=' .env",
+     "grep -m 1 '^APP_ENV=' .env", "rg -g '!vendor' '^APP_ENV=' .env", "rg -tsql -l foo .env",
+     "rg -z '^APP_ENV=' .env", "rg -zl foo .env", "grep --max-count 1 '^APP_ENV=' .env",
+     "rg --color never '^APP_ENV=' .env", "grep --color '^APP_ENV=' .env", "grep -G '^APP_ENV=' .env",
+     "rg -N '^APP_ENV=' .env", "rg -l foo .env", "grep -L foo .env", "grep -qf patterns .env"].each do |command|
+      assert_nil secret_decision(command), command
+    end
+  end
+
   def test_secret_hook_reads_redirect_targets_as_the_shell_does
     skip "python3 missing" unless system("command -v python3 >/dev/null 2>&1")
     # A quoted terminal device is still a terminal, and so is a file descriptor; the last redirect wins.

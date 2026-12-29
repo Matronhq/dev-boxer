@@ -266,13 +266,15 @@ class ClaudeModuleTest < DevBoxer::Testing::ModuleTestCase
      # The c, l and q here are in an option's value.
      "rg -gsrc foo .env", "rg -rql foo .env", "rg -tsql foo .env", "rg -g src/lib foo .env", "grep -dskip foo .env",
      # A value that looks like an exact key is not the pattern.
-     "rg -r '^A=' foo .env", "rg --replace '^A=' foo .env", "grep --label '^A=' foo .env"].each do |command|
+     "rg -r '^A=' foo .env", "rg --replace '^A=' foo .env", "grep --label '^A=' foo .env",
+     "rg --glob-not '^A=' foo .env", "rg -G '^A=' foo .env", "rg --in '^A=' foo .env"].each do |command|
       assert_equal "deny", secret_decision(command), command
     end
     ["grep -E -e '^(APP_ENV)=' .env", "grep -E --regexp='^(APP_ENV)=' .env", "grep -E -e '^A=' -e '^B=' .env",
      "grep -E -- '^(APP_ENV)=' .env", "grep -Eh '^(A|B)=' .env", "grep -m1 '^APP_ENV=' .env",
      "grep -m 1 '^APP_ENV=' .env", "rg -g '!vendor' '^APP_ENV=' .env", "rg -tsql -l foo .env",
      "rg -z '^APP_ENV=' .env", "rg -zl foo .env", "grep --max-count 1 '^APP_ENV=' .env",
+     "rg --color never '^APP_ENV=' .env", "grep --color '^APP_ENV=' .env", "grep -G '^APP_ENV=' .env",
      "rg -N '^APP_ENV=' .env", "rg -l foo .env", "grep -L foo .env", "grep -qf patterns .env"].each do |command|
       assert_nil secret_decision(command), command
     end

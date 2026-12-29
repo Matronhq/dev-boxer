@@ -77,16 +77,19 @@ WRAPPERS = {
 GREP_UNSAFE_FLAGS = set("vzABC0123456789")  # -z makes the file one line; a bare number is that much context
 RG_UNSAFE_FLAGS = set("vABC")  # its -z searches compressed files
 # Short options that take a value, whose letters are not flags: `rg -gsrc` has no -c in it. -e is read on its own.
-GREP_VALUE_FLAGS = set("ABCDdfm")
-RG_VALUE_FLAGS = set("ABCEMTdfgjmrt")
-# Long options whose value may be the next word, for either program. --color is left out: grep's takes only `=`.
+GREP_VALUE_FLAGS = set("ABCDXdfm")
+RG_VALUE_FLAGS = set("ABCEGMTdfgjmrt")
+# Long options whose value may be the next word, beside those the unsafe list refuses (GNU grep 3.12, ripgrep 16).
 GREP_VALUE_LONG = {
-    "--binary-files", "--colors", "--devices", "--dfa-size-limit", "--directories", "--encoding", "--engine", "--exclude",
-    "--exclude-dir", "--exclude-from", "--field-context-separator", "--field-match-separator", "--file", "--generate",
-    "--glob", "--group-separator", "--hostname-bin", "--hyperlink-format", "--iglob", "--ignore-file", "--include",
-    "--label", "--max-columns", "--max-count", "--max-depth", "--max-filesize", "--path-separator", "--pre",
-    "--pre-glob", "--regex-size-limit", "--replace", "--sort", "--sortr", "--threads", "--type", "--type-add",
-    "--type-clear", "--type-not",
+    "--binary-files", "--devices", "--directories", "--exclude", "--exclude-dir", "--exclude-from", "--file",
+    "--group-separator", "--include", "--label", "--max-count",
+}
+RG_VALUE_LONG = {
+    "--color", "--colors", "--dfa-size-limit", "--encoding", "--engine", "--field-context-separator",
+    "--field-match-separator", "--file", "--generate", "--glob", "--glob-not", "--hostname-bin", "--hyperlink-format",
+    "--iglob", "--ignore-file", "--in", "--in0", "--max-bytes", "--max-columns", "--max-count", "--max-depth",
+    "--max-filesize", "--maxdepth", "--path-separator", "--pre", "--pre-glob", "--regex-size-limit", "--replace",
+    "--sort", "--sortr", "--threads", "--type", "--type-add", "--type-clear", "--type-not",
 }
 GREP_UNSAFE_LONG = re.compile(r"--(?:inv|a|be|con|pass|null-d|multiline-d|json)")
 GREP_REGEXP_LONG = re.compile(r"--reg(?:e(?:xp?)?)?")
@@ -609,7 +612,9 @@ def is_rg(w) -> bool:
 
 def grep_args(w):
     """A grep's or rg's short flags, long options, patterns and files, as the program itself tells them apart."""
-    takes_value = RG_VALUE_FLAGS if is_rg(w) else GREP_VALUE_FLAGS
+    takes_value, long_takes_value = (
+        (RG_VALUE_FLAGS, RG_VALUE_LONG) if is_rg(w) else (GREP_VALUE_FLAGS, GREP_VALUE_LONG)
+    )
     flags, longs, patterns, words = set(), set(), [], []
     args = iter(w[1:])
     for a in args:
@@ -621,7 +626,7 @@ def grep_args(w):
                 patterns.append(value if given else next(args, ""))
                 continue
             longs.add(name)
-            if name in GREP_VALUE_LONG and not given:
+            if name in long_takes_value and not given:
                 next(args, "")
         elif a.startswith("-"):
             for i, flag in enumerate(a[1:], start=2):
